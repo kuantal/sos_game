@@ -2,6 +2,8 @@
 
 Tarayıcıda çalışan, aynı cihazda 2–4 kişiyle veya isteğe bağlı AI rakibe karşı oynanabilen SOS oyunu. Oyun durumu bu cihazdaki tarayıcıda saklanır.
 
+Canlı oyun: https://kuantal.github.io/sos_game/
+
 ## Geliştirme
 
 - Node.js 20.19+ veya 22.12+
@@ -21,5 +23,7 @@ Tarayıcıda çalışan, aynı cihazda 2–4 kişiyle veya isteğe bağlı AI ra
 
 - `npm test`
 - `npm run build`
+
+`main` dalına her push, testleri çalıştırır ve GitHub Pages dağıtımını günceller.
 
 Ürün kapsamı ve oyun kuralları için [docs/sos-game-plan.md](docs/sos-game-plan.md) dosyasına bakın.
