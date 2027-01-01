@@ -1,5 +1,7 @@
 # SOS Oyunu — Ürün ve Uygulama Planı
 
+> Bu belge ilk yerel oyun sürümünün kapsamını ve kurallarını tanımlar. Çevrim içi oda/lobi, davetler, oyuncu bulma, AI’a geçiş ve tam ekran oyun görünümü için güncel kapsam [online-multiplayer-plan.md](online-multiplayer-plan.md) içindedir.
+
 ## 1. Amaç
 
 Kareli okul defteri görünümünde, aynı cihaz başında sırayla oynanabilen bir SOS oyunu geliştirmek. Oyun alanı farklı boyutlarda kurulabilmeli; küçük bir tahta, 20×20 tahta ve ekrana/sayfaya uyum sağlayan “defter boyutu” seçeneği sunulmalı. İlk sürüm çevrimdışı, kurulum gerektirmeyen bir web uygulaması olarak tasarlanır.
@@ -34,7 +36,7 @@ Başvurulan [SOS oyun kuralları](https://kuralatlas.com.tr/oyunlar/sos/) temel 
 
 ### İlk sürüm dışında
 
-- İnternet üzerinden çok oyunculu oyun, hesaplar ve oda eşleştirme.
+- İnternet üzerinden çok oyunculu oyun, hesaplar ve oda eşleştirme (bu ilk yerel sürüm planının dışında; sonraki aşama planı için yukarıdaki çevrim içi planına bakın).
 - Birden fazla AI rakip, kişilik seçenekleri ve ayrı ayrı ayarlanabilir AI davranışları.
 - Turnuva/lig, geçmiş oyun istatistikleri ve paylaşılabilir skor panosu.
 - Kuralların değiştirilebilir olduğu özel oyun varyantları.

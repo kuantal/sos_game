@@ -1,5 +1,7 @@
 # SOS — Mobil Oyun Arayüzü Yenileme Planı
 
+> Bu belge mevcut mobil düzeni ve yerel oyun akışını temel alır. Çevrim içi oyunda tam ekran ve sade oyun yüzeyi gereksinimleri için [online-multiplayer-plan.md](online-multiplayer-plan.md) geçerlidir; oyun sırasında lobi, uygulama başlığı ve ayrı yan panel gösterilmemelidir.
+
 ## Amaç
 
 Mevcut kareli defter görselini koruyarak web arayüzünü telefonda oynanan bir mobil oyun hissine yaklaştırmak. Görünüm dar portre ekranlarda tek elle kullanılabilir, ekranlar arasında net gezinilebilir ve oyun tahtasına odaklı olmalı; masaüstü ve tablet düzeni de korunmalı. Bu yenileme oyun kurallarını veya kayıt biçimini değiştirmez.
