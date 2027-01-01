@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { Server, Socket } from 'socket.io';
-import { createGame, isValidGameState, playMove, type GameState } from '../src/game.js';
-import type { InviteNotice, InviteRecord, PresenceStatus, PublicPlayer, RoomSettings, RoomSnapshot, SessionProfile } from '../src/online-types.js';
+import { createGame, defaultPenColor, isValidGameState, playMove, type GameState, type PenColor } from '../src/game.js';
+import type { InviteNotice, InviteRecord, LobbyStats, PresenceStatus, PublicPlayer, RoomSettings, RoomSnapshot, SessionProfile } from '../src/online-types.js';
 import type { GameStore } from './store.js';
 import { ZodError } from 'zod';
 import {
@@ -14,6 +14,7 @@ import {
   parsePayload,
   presenceSchema,
   readySchema,
+  roomInkColorSchema,
   roomIdSchema,
   roomSettingsUpdateSchema,
 } from './validation.js';
@@ -53,7 +54,7 @@ export class GameService {
   private readonly sockets = new Map<string, SocketWithProfile>();
   private readonly profiles = new Map<string, SessionProfile>();
   private readonly availablePlayers = new Set<string>();
-  private readonly matchmakingQueue: Array<{ playerId: string; settings: RoomSettings }> = [];
+  private readonly matchmakingQueue: Array<{ playerId: string; settings: RoomSettings; inkColor: PenColor }> = [];
   private readonly invites = new Map<string, InviteRecord>();
   private readonly disconnectTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly eventTimes = new Map<string, number[]>();
@@ -115,6 +116,7 @@ export class GameService {
     socket.on('room:resume', this.guard(socket, 'room:resume', (value) => this.resumeRoom(socket, value)));
     socket.on('room:settings', this.guard(socket, 'room:settings', (value) => this.updateRoomSettings(socket, value)));
     socket.on('room:ready', this.guard(socket, 'room:ready', (value) => this.setReady(socket, value)));
+    socket.on('room:ink-color', this.guard(socket, 'room:ink-color', (value) => this.setRoomInkColor(socket, value)));
     socket.on('room:start', this.guard(socket, 'room:start', (value) => this.startRoom(socket, value)));
     socket.on('room:leave', this.guard(socket, 'room:leave', (value) => this.leaveRoom(socket, value)));
     socket.on('game:move', this.guard(socket, 'game:move', (value) => this.makeMove(socket, value)));
@@ -182,13 +184,20 @@ export class GameService {
       .map((id) => ({ id, name: this.profiles.get(id)!.name, status: 'available' as PresenceStatus }));
   }
 
+  getLobbyStats(): LobbyStats {
+    const readyPlayers = [...this.rooms.values()]
+      .filter((room) => room.status === 'waiting')
+      .reduce((count, room) => count + room.members.filter((member) => member.ready && member.connected).length, 0);
+    return { connectedPlayers: this.sockets.size, readyPlayers };
+  }
+
   private broadcastPresence(): void {
     this.io.emit('presence:list', this.getAvailablePlayers());
   }
 
   private async joinMatchmaking(socket: SocketWithProfile, value: unknown): Promise<void> {
     const profile = this.profile(socket);
-    const { settings } = parsePayload(matchmakingRequestSchema, value);
+    const { settings, inkColor = defaultPenColor(0) } = parsePayload(matchmakingRequestSchema, value);
     this.ensureNotInRoomOrQueue(profile.id);
     this.availablePlayers.delete(profile.id);
 
@@ -197,7 +206,7 @@ export class GameService {
       && entry.settings.cols === settings.cols
       && entry.settings.paperStyle === settings.paperStyle);
     if (opponentIndex < 0) {
-      this.matchmakingQueue.push({ playerId: profile.id, settings });
+      this.matchmakingQueue.push({ playerId: profile.id, settings, inkColor });
       socket.emit('matchmaking:status', { status: 'searching', queuedAt: Date.now() });
       this.broadcastPresence();
       return;
@@ -205,14 +214,14 @@ export class GameService {
 
     const [opponent] = this.matchmakingQueue.splice(opponentIndex, 1);
     if (!opponent || !this.sockets.has(opponent.playerId)) {
-      this.matchmakingQueue.push({ playerId: profile.id, settings });
+      this.matchmakingQueue.push({ playerId: profile.id, settings, inkColor });
       socket.emit('matchmaking:status', { status: 'searching', queuedAt: Date.now() });
       return;
     }
 
     const opponentProfile = this.profiles.get(opponent.playerId);
     if (!opponentProfile) throw new GameActionError('Eşleşme oyuncusu artık çevrim içi değil.');
-    const room = this.makeRoom(opponentProfile, opponent.settings, [opponentProfile, profile]);
+    const room = this.makeRoom(opponentProfile, opponent.settings, [opponentProfile, profile], [opponent.inkColor, inkColor]);
     room.status = 'playing';
     room.members = room.members.map((member) => ({ ...member, ready: true }));
     room.game = this.makeInitialGame(room);
@@ -235,14 +244,14 @@ export class GameService {
     if (this.matchmakingQueue.some((entry) => entry.playerId === playerId)) throw new GameActionError('Zaten eşleşme aranıyor.');
   }
 
-  private makeRoom(host: SessionProfile, settings: RoomSettings, profiles: SessionProfile[] = [host]): RoomSnapshot {
+  private makeRoom(host: SessionProfile, settings: RoomSettings, profiles: SessionProfile[] = [host], inkColors: PenColor[] = []): RoomSnapshot {
     const roomId = randomUUID();
     const room: RoomSnapshot = {
       id: roomId,
       hostId: host.id,
       status: 'waiting',
       settings,
-      members: profiles.map((profile) => ({ id: profile.id, name: profile.name, ready: profile.id === host.id, connected: true })),
+      members: profiles.map((profile, index) => ({ id: profile.id, name: profile.name, inkColor: inkColors[index] ?? defaultPenColor(index), ready: profile.id === host.id, connected: true })),
       game: null,
       revision: 0,
       updatedAt: Date.now(),
@@ -253,13 +262,13 @@ export class GameService {
     return room;
   }
 
-  private async getOrCreateWaitingRoom(host: SessionProfile, settings: RoomSettings): Promise<RoomSnapshot> {
+  private async getOrCreateWaitingRoom(host: SessionProfile, settings: RoomSettings, inkColor: PenColor): Promise<RoomSnapshot> {
     return this.withPlayerLock(host.id, async () => {
       const existingId = this.roomByPlayer.get(host.id);
       const existing = existingId ? this.rooms.get(existingId) : undefined;
       if (existing?.status === 'waiting' && existing.hostId === host.id) return existing;
       this.ensureNotInRoomOrQueue(host.id);
-      const room = this.makeRoom(host, settings);
+      const room = this.makeRoom(host, settings, [host], [inkColor]);
       await this.persistRoom(room);
       this.sockets.get(host.id)?.join(room.id);
       this.emitRoom(room);
@@ -270,10 +279,10 @@ export class GameService {
 
   private async sendInvite(socket: SocketWithProfile, value: unknown): Promise<void> {
     const profile = this.profile(socket);
-    const { toPlayerId, settings } = parsePayload(inviteSendSchema, value);
+    const { toPlayerId, settings, inkColor = defaultPenColor(0) } = parsePayload(inviteSendSchema, value);
     if (toPlayerId === profile.id) throw new GameActionError('Kendine davet gönderemezsin.');
     if (!this.availablePlayers.has(toPlayerId) || !this.sockets.has(toPlayerId)) throw new GameActionError('Bu oyuncu şu anda davet almaya açık değil.');
-    const room = await this.getOrCreateWaitingRoom(profile, settings);
+    const room = await this.getOrCreateWaitingRoom(profile, settings, inkColor);
     if (room.members.length >= 4) throw new GameActionError('Oda dolu.');
     const invite: InviteRecord = {
       id: randomUUID(), fromPlayerId: profile.id, fromName: profile.name, toPlayerId, toName: this.profiles.get(toPlayerId)?.name,
@@ -330,8 +339,8 @@ export class GameService {
 
   private async createInviteLink(socket: SocketWithProfile, value: unknown): Promise<void> {
     const profile = this.profile(socket);
-    const { settings } = parsePayload(inviteLinkSchema, value);
-    const room = await this.getOrCreateWaitingRoom(profile, settings);
+    const { settings, inkColor = defaultPenColor(0) } = parsePayload(inviteLinkSchema, value);
+    const room = await this.getOrCreateWaitingRoom(profile, settings, inkColor);
     if (room.members.length >= 4) throw new GameActionError('Oda dolu.');
     const token = randomBytes(32).toString('base64url');
     const invite: InviteRecord = {
@@ -374,7 +383,7 @@ export class GameService {
         const current = this.rooms.get(room.id);
         if (!current || current.status !== 'waiting' || current.members.length >= 4) throw new GameActionError('Oda artık katılım kabul etmiyor.');
         if (current.members.some((member) => member.id === profile.id)) throw new GameActionError('Oyuncu zaten bu odada.');
-        current.members.push({ id: profile.id, name: profile.name, ready: false, connected: true });
+        current.members.push({ id: profile.id, name: profile.name, inkColor: defaultPenColor(current.members.length), ready: false, connected: true });
         current.updatedAt = Date.now();
         this.roomByPlayer.set(profile.id, current.id);
         this.availablePlayers.delete(profile.id);
@@ -431,6 +440,19 @@ export class GameService {
     });
   }
 
+  private async setRoomInkColor(socket: SocketWithProfile, value: unknown): Promise<void> {
+    const profile = this.profile(socket);
+    const { roomId, inkColor } = parsePayload(roomInkColorSchema, value);
+    await this.withRoomLock(roomId, async () => {
+      const room = this.getMemberRoom(roomId, profile.id);
+      if (room.status !== 'waiting') throw new GameActionError('Oyun başladıktan sonra kalem rengi değiştirilemez.');
+      room.members = room.members.map((member) => member.id === profile.id ? { ...member, inkColor } : member);
+      room.updatedAt = Date.now();
+      await this.persistRoom(room);
+      this.emitRoom(room);
+    });
+  }
+
   private async startRoom(socket: SocketWithProfile, value: unknown): Promise<void> {
     const profile = this.profile(socket);
     const { roomId } = parsePayload(roomIdSchema, value);
@@ -450,7 +472,8 @@ export class GameService {
   }
 
   private makeInitialGame(room: RoomSnapshot): GameState {
-    const state = createGame(room.settings.rows, room.settings.cols, room.members.map((member) => member.name), [], 'medium', room.settings.paperStyle);
+    const state = createGame(room.settings.rows, room.settings.cols, room.members.map((member) => member.name), [], 'medium', room.settings.paperStyle,
+      room.members.map((member, index) => member.inkColor ?? defaultPenColor(index)));
     return { ...state, players: state.players.map((player, index) => ({ ...player, id: room.members[index]!.id })) };
   }
 

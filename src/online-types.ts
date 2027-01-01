@@ -1,4 +1,4 @@
-import type { GameState, PaperStyle } from './game.js';
+import type { GameState, PaperStyle, PenColor } from './game.js';
 
 export type RoomStatus = 'waiting' | 'playing' | 'finished' | 'closed';
 export type PresenceStatus = 'available' | 'in-room' | 'in-queue' | 'offline';
@@ -9,9 +9,15 @@ export interface PublicPlayer {
   status: PresenceStatus;
 }
 
+export interface LobbyStats {
+  connectedPlayers: number;
+  readyPlayers: number;
+}
+
 export interface RoomMember {
   id: string;
   name: string;
+  inkColor?: PenColor;
   ready: boolean;
   connected: boolean;
 }

@@ -1,5 +1,6 @@
 import { io, type Socket } from 'socket.io-client';
-import type { InviteNotice, PublicPlayer, RoomSettings, RoomSnapshot, SessionProfile } from './online-types.js';
+import type { PenColor } from './game.js';
+import type { InviteNotice, LobbyStats, PublicPlayer, RoomSettings, RoomSnapshot, SessionProfile } from './online-types.js';
 
 type ServerEvents = {
   'session:ready': (profile: Pick<SessionProfile, 'id' | 'name'>) => void;
@@ -19,17 +20,18 @@ type ServerEvents = {
 
 type ClientEvents = {
   'presence:set': (payload: { available: boolean }) => void;
-  'matchmaking:join': (payload: { settings: RoomSettings }) => void;
+  'matchmaking:join': (payload: { settings: RoomSettings; inkColor: PenColor }) => void;
   'matchmaking:leave': () => void;
-  'invite:send': (payload: { toPlayerId: string; settings: RoomSettings }) => void;
+  'invite:send': (payload: { toPlayerId: string; settings: RoomSettings; inkColor: PenColor }) => void;
   'invite:accept': (payload: { inviteId: string }) => void;
   'invite:decline': (payload: { inviteId: string }) => void;
   'invite:cancel': (payload: { inviteId: string }) => void;
-  'invite:create-link': (payload: { settings: RoomSettings }) => void;
+  'invite:create-link': (payload: { settings: RoomSettings; inkColor: PenColor }) => void;
   'invite:join-link': (payload: { token: string }) => void;
   'room:resume': (payload: { roomId: string }) => void;
   'room:settings': (payload: { roomId: string; settings: RoomSettings }) => void;
   'room:ready': (payload: { roomId: string; ready: boolean }) => void;
+  'room:ink-color': (payload: { roomId: string; inkColor: PenColor }) => void;
   'room:start': (payload: { roomId: string }) => void;
   'room:leave': (payload: { roomId: string }) => void;
   'game:move': (payload: { roomId: string; moveId: string; row: number; col: number; letter: 'S' | 'O'; stroke?: Array<{ x: number; y: number }> }) => void;
@@ -69,6 +71,17 @@ export class OnlineClient {
     const session = await response.json().catch(() => null) as Pick<SessionProfile, 'id' | 'name'> | null;
     if (!session?.id || !session.name) throw new Error('Sunucudan geçerli bir oturum yanıtı alınamadı. API adresini kontrol edin.');
     return session;
+  }
+
+  async loadLobbyStats(): Promise<LobbyStats> {
+    this.ensureServerConfigured();
+    const response = await fetch(`${this.baseUrl}/api/lobby-stats`, { credentials: 'include' });
+    if (!response.ok) throw new Error('Çevrim içi oyuncu istatistikleri alınamadı.');
+    const stats = await response.json().catch(() => null) as LobbyStats | null;
+    if (!stats || !Number.isInteger(stats.connectedPlayers) || !Number.isInteger(stats.readyPlayers)) {
+      throw new Error('Sunucudan geçerli oyuncu istatistiği alınamadı.');
+    }
+    return stats;
   }
 
   async createSession(name: string): Promise<Pick<SessionProfile, 'id' | 'name'>> {

@@ -108,6 +108,7 @@ describe('Çevrim içi oyun güvenliği', () => {
     const service = new GameService(io as never, makeStore());
     const host = attach(io, service, profile(crypto.randomUUID(), 'Ada'));
     const guest = attach(io, service, profile(crypto.randomUUID(), 'Deniz'));
+    expect(service.getLobbyStats()).toEqual({ connectedPlayers: 2, readyPlayers: 0 });
 
     host.trigger('invite:create-link', { settings: { rows: 6, cols: 6, paperStyle: 'classic' } });
     await settle();
@@ -119,11 +120,24 @@ describe('Çevrim içi oyun güvenliği', () => {
     await settle();
     const waitingRoom = guest.last('room:state') as RoomSnapshot;
     expect(waitingRoom.members).toHaveLength(2);
+    expect(service.getLobbyStats()).toEqual({ connectedPlayers: 2, readyPlayers: 1 });
+
+    guest.trigger('room:ink-color', { roomId: link.roomId, inkColor: '#ffffff' });
+    await settle();
+    expect(guest.last('room:error')).toEqual({ message: 'İstek biçimi geçersiz.' });
+
+    guest.trigger('room:ink-color', { roomId: link.roomId, inkColor: '#7650a4' });
+    await settle();
+    expect((host.last('room:state') as RoomSnapshot).members[1]?.inkColor).toBe('#7650a4');
 
     guest.trigger('room:ready', { roomId: link.roomId, ready: true });
     await settle();
+    expect(service.getLobbyStats()).toEqual({ connectedPlayers: 2, readyPlayers: 2 });
     host.trigger('room:start', { roomId: link.roomId });
     await settle();
+    expect(service.getLobbyStats()).toEqual({ connectedPlayers: 2, readyPlayers: 0 });
+    const startedRoom = host.last('room:state') as RoomSnapshot;
+    expect(startedRoom.game?.players.map((player) => player.inkColor)).toEqual(['#245ba8', '#7650a4']);
 
     const moveId = crypto.randomUUID();
     host.trigger('game:move', { roomId: link.roomId, moveId, row: 0, col: 0, letter: 'S' });

@@ -15,6 +15,23 @@ describe('SOS oyun motoru', () => {
     expect(createGame(20, 20, ['A', 'B']).cells).toHaveLength(400);
   });
 
+  it('oyuncu kalem renklerini saklar ve eski renksiz kayıtları kabul eder', () => {
+    const game = createGame(3, 3, ['Ada', 'Deniz'], [], 'medium', 'classic', ['#7650a4', '#26806a']);
+    expect(game.players.map((player) => player.inkColor)).toEqual(['#7650a4', '#26806a']);
+    expect(isValidGameState(game)).toBe(true);
+    expect(isValidGameState({ ...game, players: game.players.map(({ inkColor: _color, ...player }) => player) })).toBe(true);
+    expect(isValidGameState({ ...game, players: [{ ...game.players[0], inkColor: '#ffffff' }, game.players[1]] })).toBe(false);
+  });
+
+  it('her harfin sahibini sonraki oyuncu hamlelerinden bağımsız korur', () => {
+    const firstMove = playMove(createGame(3, 3, ['Ada', 'Deniz'], [], 'medium', 'classic', ['#7650a4', '#26806a']), 0, 0, 'S');
+    const secondMove = playMove(firstMove, 0, 1, 'O');
+
+    expect(secondMove.cells[0]?.playerId).toBe('player-1');
+    expect(secondMove.cells[1]?.playerId).toBe('player-2');
+    expect(secondMove.players.map((player) => player.inkColor)).toEqual(['#7650a4', '#26806a']);
+  });
+
   it.each([
     ['yatay', 2, 2, 0, 1],
     ['dikey', 2, 2, 1, 0],

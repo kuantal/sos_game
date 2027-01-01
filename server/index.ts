@@ -112,6 +112,8 @@ app.get('/api/session', async (request, response, next) => {
   } catch (error) { return next(error); }
 });
 
+app.get('/api/lobby-stats', (_request, response) => response.json(gameService.getLobbyStats()));
+
 app.post('/api/session', sessionLimiter, async (request, response, next) => {
   try {
     const { name } = parsePayload(sessionRequestSchema, request.body);

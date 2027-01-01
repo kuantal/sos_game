@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { PEN_COLOR_HEX } from '../src/game.js';
 
 export const displayNameSchema = z.string().trim().min(1).max(18)
   .refine((value) => !/[\u0000-\u001f\u007f]/u.test(value), 'Oyuncu adı kontrol karakterleri içeremez.');
@@ -8,6 +9,7 @@ export const roomSettingsSchema = z.object({
   cols: z.number().int().min(3).max(20),
   paperStyle: z.enum(['classic', 'red-margin', 'soft-green', 'warm-paper']),
 }).strict();
+const penColorSchema = z.enum(PEN_COLOR_HEX);
 
 const strokePointSchema = z.object({
   x: z.number().finite().min(0).max(1),
@@ -28,17 +30,19 @@ export const presenceSchema = z.object({ available: z.boolean() }).strict();
 
 export const sessionRequestSchema = z.object({ name: displayNameSchema }).strict();
 
-export const matchmakingRequestSchema = z.object({ settings: roomSettingsSchema }).strict();
+export const matchmakingRequestSchema = z.object({ settings: roomSettingsSchema, inkColor: penColorSchema.optional() }).strict();
 
 export const inviteSendSchema = z.object({
   toPlayerId: z.string().uuid(),
   settings: roomSettingsSchema,
+  inkColor: penColorSchema.optional(),
 }).strict();
 
 export const inviteIdSchema = z.object({ inviteId: z.string().uuid() }).strict();
 
 export const inviteLinkSchema = z.object({
   settings: roomSettingsSchema,
+  inkColor: penColorSchema.optional(),
 }).strict();
 
 export const inviteTokenSchema = z.object({
@@ -48,6 +52,10 @@ export const inviteTokenSchema = z.object({
 export const readySchema = z.object({
   roomId: z.string().uuid(),
   ready: z.boolean(),
+}).strict();
+export const roomInkColorSchema = z.object({
+  roomId: z.string().uuid(),
+  inkColor: penColorSchema,
 }).strict();
 
 export const roomSettingsUpdateSchema = z.object({

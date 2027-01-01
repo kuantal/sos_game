@@ -4,11 +4,28 @@ export type Letter = 'S' | 'O';
 export type GamePhase = 'playing' | 'finished';
 export type AIDifficulty = 'easy' | 'medium' | 'hard';
 export type PaperStyle = 'classic' | 'red-margin' | 'soft-green' | 'warm-paper';
+export const PEN_COLOR_HEX = ['#245ba8', '#c33f38', '#26806a', '#7650a4'] as const;
+export type PenColor = typeof PEN_COLOR_HEX[number];
+export const PEN_COLORS: ReadonlyArray<{ value: PenColor; label: string }> = [
+  { value: '#245ba8', label: 'Mavi' },
+  { value: '#c33f38', label: 'Kırmızı' },
+  { value: '#26806a', label: 'Yeşil' },
+  { value: '#7650a4', label: 'Mor' },
+];
+
+export function isPenColor(value: unknown): value is PenColor {
+  return typeof value === 'string' && (PEN_COLOR_HEX as readonly string[]).includes(value);
+}
+
+export function defaultPenColor(playerIndex: number): PenColor {
+  return PEN_COLOR_HEX[playerIndex % PEN_COLOR_HEX.length]!;
+}
 
 export interface Player {
   id: string;
   name: string;
   score: number;
+  inkColor?: PenColor;
   isAI?: boolean;
   aiDifficulty?: AIDifficulty;
 }
@@ -56,6 +73,7 @@ export function createGame(
   aiPlayerIndexes: number[] = [],
   aiDifficulty: AIDifficulty = 'medium',
   paperStyle: PaperStyle = 'classic',
+  playerInkColors: PenColor[] = [],
 ): GameState {
   if (!Number.isInteger(rows) || !Number.isInteger(cols) || rows < 3 || rows > 20 || cols < 3 || cols > 20) {
     throw new RangeError('Tahta ölçüleri 3 ile 20 arasında tam sayı olmalı.');
@@ -71,6 +89,7 @@ export function createGame(
     id: `player-${index + 1}`,
     name: name.trim() || `Oyuncu ${index + 1}`,
     score: 0,
+    inkColor: playerInkColors[index] ?? defaultPenColor(index),
     ...(aiPlayerIndexes.includes(index) ? { isAI: true, aiDifficulty } : {}),
   }));
 
@@ -197,6 +216,7 @@ export function isValidGameState(value: unknown): value is GameState {
   for (const player of state.players) {
     if (!player || typeof player.id !== 'string' || typeof player.name !== 'string'
       || !Number.isInteger(player.score) || player.score < 0
+      || (player.inkColor !== undefined && !isPenColor(player.inkColor))
       || (player.isAI !== undefined && typeof player.isAI !== 'boolean')
       || (player.aiDifficulty !== undefined && !['easy', 'medium', 'hard'].includes(player.aiDifficulty))
       || playerIds.has(player.id)) return false;

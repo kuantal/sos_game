@@ -1,20 +1,116 @@
 import './styles.css';
 import QRCode from 'qrcode';
 import { chooseAIMove } from './ai.js';
-import { createGame, getWinner, isValidGameState, playMove, undoMove, type AIDifficulty, type GameState, type Letter, type PaperStyle } from './game.js';
-import { recognizeLetter, type StrokePoint } from './handwriting.js';
+import { createGame, defaultPenColor, getWinner, isPenColor, isValidGameState, PEN_COLORS, playMove, undoMove, type AIDifficulty, type Coordinate, type GameState, type Letter, type PaperStyle, type PenColor } from './game.js';
+import { canStartStroke, isStylusPointer, MAX_STROKE_POINTS, recognizeLetter, shouldAppendStrokePoint, type StrokePoint } from './handwriting.js';
 import { OnlineClient } from './online.js';
 import type { InviteNotice, PublicPlayer, RoomSettings, RoomSnapshot } from './online-types.js';
 
 const STORAGE_KEY = 'sos-notebook-game-v1';
 const ONLINE_ROOM_KEY = 'sos-online-room-v1';
+const THEME_STORAGE_KEY = 'sos-page-theme-v1';
+const ONLINE_INK_COLOR_KEY = 'sos-online-ink-color-v1';
 const app = document.querySelector<HTMLDivElement>('#app')!;
+type ThemePreference = 'system' | 'light' | 'dark';
+const systemColorScheme = window.matchMedia('(prefers-color-scheme: dark)');
+
+function readThemePreference(): ThemePreference {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark' || saved === 'system') return saved;
+  } catch {
+    // Theme still works for this session when persistent storage is unavailable.
+  }
+  return 'system';
+}
+
+function readOnlineInkColor(): PenColor {
+  try {
+    const saved = localStorage.getItem(ONLINE_INK_COLOR_KEY);
+    if (isPenColor(saved)) return saved;
+  } catch {
+    // The online color still has a session default when storage is unavailable.
+  }
+  return defaultPenColor(0);
+}
+
+function saveOnlineInkColor(color: PenColor): void {
+  onlineInkColor = color;
+  try {
+    localStorage.setItem(ONLINE_INK_COLOR_KEY, color);
+  } catch {
+    // Keep the selected color for the current page when persistence is unavailable.
+  }
+}
+
+function handDrawnSosPath(line: Coordinate[]): string {
+  const start = line[0]!;
+  const end = line[2]!;
+  const x1 = start.col + 0.5;
+  const y1 = start.row + 0.5;
+  const dx = end.col - start.col;
+  const dy = end.row - start.row;
+  const length = Math.hypot(dx, dy);
+  let seed = (start.row * 1009 + start.col * 9176 + end.row * 6113 + end.col * 1013 + 1) >>> 0;
+  const nextRandom = (): number => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 0x100000000;
+  };
+  const points = Array.from({ length: 7 }, (_, index) => {
+    const progress = index / 6;
+    const offset = index === 0 || index === 6 ? 0 : (nextRandom() * 2 - 1) * 0.055;
+    return {
+      x: x1 + dx * progress - (dy / length) * offset,
+      y: y1 + dy * progress + (dx / length) * offset,
+    };
+  });
+  const curves = points.slice(1).map((point, index) => {
+    const previous = points[index]!;
+    const before = points[Math.max(0, index - 1)]!;
+    const after = points[Math.min(points.length - 1, index + 2)]!;
+    const control1X = previous.x + (point.x - before.x) / 6;
+    const control1Y = previous.y + (point.y - before.y) / 6;
+    const control2X = point.x - (after.x - previous.x) / 6;
+    const control2Y = point.y - (after.y - previous.y) / 6;
+    return `C ${control1X.toFixed(3)} ${control1Y.toFixed(3)} ${control2X.toFixed(3)} ${control2Y.toFixed(3)} ${point.x.toFixed(3)} ${point.y.toFixed(3)}`;
+  }).join(' ');
+
+  return `M ${x1} ${y1} ${curves}`;
+}
+
+let themePreference = readThemePreference();
+
+function applyTheme(): void {
+  const resolvedTheme = themePreference === 'system' ? (systemColorScheme.matches ? 'dark' : 'light') : themePreference;
+  document.documentElement.dataset.theme = resolvedTheme;
+  document.documentElement.style.setProperty('color-scheme', resolvedTheme === 'light' ? 'only light' : 'dark', 'important');
+  document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]')?.setAttribute('content', resolvedTheme === 'light' ? 'only light' : 'dark');
+  document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', resolvedTheme === 'dark' ? '#171b23' : '#f6f3ed');
+}
+
+function setThemePreference(preference: ThemePreference): void {
+  themePreference = preference;
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, themePreference);
+  } catch {
+    // Keep the selected appearance active even if it cannot be saved.
+  }
+  applyTheme();
+}
+
+applyTheme();
+systemColorScheme.addEventListener('change', () => {
+  if (themePreference === 'system') applyTheme();
+});
 
 let game: GameState | null = loadGame();
 let selectedCell: { row: number; col: number } | null = null;
 let activeLetter: Letter = 'S';
-let activeStroke: { cell: HTMLButtonElement; pointerId: number; points: StrokePoint[]; moved: boolean; preview: SVGSVGElement; path: SVGPathElement; width: number; height: number } | null = null;
+let activeStroke: { cell: HTMLButtonElement; pointerId: number; pointerType: string; points: StrokePoint[]; moved: boolean; preview: SVGSVGElement; path: SVGPathElement; previewPathData: string; width: number; height: number } | null = null;
+let drawingInputStatus = '';
 let clickToSuppress: HTMLButtonElement | null = null;
+let playerInkColors: PenColor[] = Array.from({ length: 4 }, (_, index) => defaultPenColor(index));
+let onlineInkColor: PenColor = readOnlineInkColor();
 let setup = { playerCount: 2, rows: 20, cols: 20, preset: 'notebook', aiOpponent: false, aiDifficulty: 'medium' as AIDifficulty, paperStyle: 'classic' as PaperStyle };
 if (game?.paperStyle) setup.paperStyle = game.paperStyle;
 let playerNames = ['Oyuncu 1', 'Oyuncu 2', 'Oyuncu 3', 'Oyuncu 4'];
@@ -26,6 +122,9 @@ let isNewGameConfirmOpen = false;
 type OnlineMode = 'setup' | 'profile' | 'lobby' | 'room' | 'playing';
 let onlineMode: OnlineMode = 'setup';
 let onlineClient: OnlineClient | null = null;
+let lobbyStatsClient: OnlineClient | null = null;
+let lobbyStatsTimer: number | null = null;
+let lobbyStatsRequest = 0;
 let onlineProfile: { id: string; name: string } | null = null;
 let onlineConnected = false;
 let onlineStatus = '';
@@ -42,18 +141,10 @@ let isFullscreen = false;
 let pendingInviteToken: string | null = null;
 let onlineInviteLink: string | null = null;
 let lastFullscreenChangeAt = 0;
-let isQrDialogOpening = false;
 
-function shell(content: string, cleanGame = false, gameSurface = false, showQr = false): string {
+function shell(content: string, cleanGame = false, gameSurface = false): string {
   const immersiveClass = cleanGame || (gameSurface && (isFullscreen || onlineViewportFallback));
   return `<div class="app-shell${gameSurface ? ' app-shell-game' : ''}${immersiveClass ? ' app-shell-online-game' : ''}${onlineViewportFallback && gameSurface ? ' online-viewport-fallback' : ''}">
-    ${cleanGame || gameSurface ? '' : `<header class="topbar">
-      <a class="brand" href="#" aria-label="SOS oyunu ana sayfa">
-        <span class="brand-mark" aria-hidden="true">S.O.S</span>
-        <span class="brand-copy"><strong>Kareli Defter</strong><span>Arkadaşlarla SOS</span></span>
-      </a>
-      <div class="topbar-actions"><span class="top-note">Bir kalem, bir kareli sayfa, bolca dikkat.</span>${showQr ? `<button class="qr-trigger" type="button" data-action="show-current-qr" aria-label="Bu sayfayı telefonda açmak için QR kodunu göster"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM19 14h2v2h-2zM19 19h2v2h-2zM14 19h2v2h-2zM7 7H6v1h1zM18 7h-1v1h1zM7 18H6v1h1z" /></svg><span>Mobilde aç</span></button>` : ''}</div>
-    </header>`}
     <main>${content}</main>
   </div>`;
 }
@@ -96,41 +187,49 @@ function escapeHtml(value: string): string {
   })[char] ?? char);
 }
 
-async function showCurrentPageQr(): Promise<void> {
-  if (isQrDialogOpening || app.querySelector('.qr-dialog')) return;
-  isQrDialogOpening = true;
+function renderPenColorOptions(selected: PenColor, dataAttribute: string, label: string): string {
+  return `<div class="pen-color-picker" role="group" aria-label="${escapeHtml(label)}">${PEN_COLORS.map(({ value, label: colorName }) =>
+    `<button class="pen-color-choice" type="button" ${dataAttribute} data-ink-color="${value}" style="--pen-color:${value}" aria-label="${colorName} kalem rengi" aria-pressed="${selected === value}"><span aria-hidden="true"></span></button>`).join('')}</div>`;
+}
+
+async function renderHomeQr(): Promise<void> {
+  const image = app.querySelector<HTMLImageElement>('.preview-qr-image');
+  const status = app.querySelector<HTMLElement>('.preview-qr-status');
+  if (!image || !status) return;
   try {
     const url = window.location.href;
-    const image = await QRCode.toDataURL(url, {
-      width: 240,
-      margin: 2,
+    const dataUrl = await QRCode.toDataURL(url, {
+      width: 144,
+      margin: 1,
       errorCorrectionLevel: 'M',
       color: { dark: '#252833', light: '#fffefa' },
     });
-    const dialog = document.createElement('dialog');
-    dialog.className = 'qr-dialog';
-    dialog.setAttribute('aria-labelledby', 'qr-dialog-title');
-    dialog.innerHTML = `<div class="qr-dialog-content">
-      <button class="qr-dialog-close" type="button" aria-label="QR penceresini kapat">×</button>
-      <p class="eyebrow">Mobilde aç</p>
-      <h2 id="qr-dialog-title">Bu sayfayı telefonunda aç</h2>
-      <p class="qr-dialog-help">Telefonunun kamerasıyla kodu tara.</p>
-      <img class="qr-image" src="${image}" alt="${escapeHtml(url)} adresini açan QR kod" />
-      <p class="qr-dialog-url">${escapeHtml(url)}</p>
-    </div>`;
-    app.append(dialog);
-    dialog.addEventListener('close', () => dialog.remove(), { once: true });
-    dialog.addEventListener('click', (event) => {
-      if (event.target === dialog) dialog.close();
-    });
-    dialog.querySelector<HTMLButtonElement>('.qr-dialog-close')?.addEventListener('click', () => dialog.close());
-    dialog.showModal();
-    dialog.querySelector<HTMLButtonElement>('.qr-dialog-close')?.focus();
+    if (!image.isConnected) return;
+    image.src = dataUrl;
+    image.alt = `Bu sayfayı açmak için QR kodu: ${url}`;
+    status.textContent = '';
   } catch {
-    const error = app.querySelector<HTMLElement>('#setup-error');
-    if (error) error.textContent = 'QR kodu oluşturulamadı. Sayfa adresini kontrol edip yeniden dene.';
-  } finally {
-    isQrDialogOpening = false;
+    if (image.isConnected) status.textContent = 'QR kodu oluşturulamadı.';
+  }
+}
+
+async function updateHomeLobbyStats(): Promise<void> {
+  const request = ++lobbyStatsRequest;
+  try {
+    lobbyStatsClient ??= new OnlineClient();
+    const stats = await lobbyStatsClient.loadLobbyStats();
+    if (request !== lobbyStatsRequest) return;
+    const connected = app.querySelector<HTMLElement>('[data-lobby-stat="connected"]');
+    const ready = app.querySelector<HTMLElement>('[data-lobby-stat="ready"]');
+    const status = app.querySelector<HTMLElement>('.preview-lobby-stats-status');
+    if (!connected || !ready || !status) return;
+    connected.textContent = String(stats.connectedPlayers);
+    ready.textContent = String(stats.readyPlayers);
+    status.textContent = 'Canlı sunucu istatistikleri';
+  } catch {
+    if (request !== lobbyStatsRequest) return;
+    const status = app.querySelector<HTMLElement>('.preview-lobby-stats-status');
+    if (status) status.textContent = 'Çevrim içi sunucuya ulaşılamıyor.';
   }
 }
 
@@ -158,49 +257,56 @@ function renderSetup(): void {
     const mark = letter ? `preview-mark preview-mark-${letter.toLowerCase()}` : '';
     return `<i class="${mark}">${letter}</i>`;
   }).join('');
-  const nameFields = Array.from({ length: setup.playerCount }, (_, index) => `
-    <label class="field-label">${index === aiIndex ? 'Bilgisayar rakip' : `Oyuncu ${index + 1}`}
-      <input class="text-input" ${index === aiIndex ? 'value="Defter Ustası" readonly aria-label="Yapay zekâ rakibi"' : `name="player-${index}" maxlength="18" value="${escapeHtml(playerNames[index] ?? `Oyuncu ${index + 1}`)}" autocomplete="off"`} />
-    </label>`).join('');
+  const nameFields = Array.from({ length: setup.playerCount }, (_, index) => {
+    const playerLabel = index === aiIndex ? 'Bilgisayar rakip' : `Oyuncu ${index + 1}`;
+    return `<div class="player-setup-card">
+      <label class="field-label">${playerLabel}
+        <input class="text-input" ${index === aiIndex ? 'value="Defter Ustası" readonly aria-label="Yapay zekâ rakibi"' : `name="player-${index}" maxlength="18" value="${escapeHtml(playerNames[index] ?? `Oyuncu ${index + 1}`)}" autocomplete="off"`} />
+      </label>
+      ${renderPenColorOptions(playerInkColors[index] ?? defaultPenColor(index), `data-local-color-player="${index}"`, `${playerLabel} kalem rengi`)}
+    </div>`;
+  }).join('');
   const isCustom = setup.preset === 'custom';
   app.innerHTML = shell(`
-    <section class="online-entry panel" aria-label="Çevrim içi oyun">
-      <div><p class="eyebrow">Arkadaşlarınla oyna</p><h2>Çevrim içi SOS masası</h2><p>Bekleyen oyuncuları gör, davet gönder veya hızlı eşleşmeye katıl. İstersen tek dokunuşla yapay zekâya karşı oyna.</p></div>
-      <button class="primary-button" type="button" data-action="open-online">Lobiye gir <span aria-hidden="true">→</span></button>
-    </section>
     <section class="setup-layout" aria-labelledby="page-title">
       <div class="setup-card panel">
-        <p class="eyebrow">Kalemini kap, sıranı bekle</p>
-        <h1 id="page-title">Defterde bir SOS<br />kapışması.</h1>
-        <p class="lead">S veya O yaz, yan yana SOS’lar oluştur ve en yüksek skora ulaş. SOS yaptığında sıra yine sende.</p>
-        <div class="section-heading"><h2>Kimler oynuyor?</h2><small>2–4 oyuncu</small></div>
+        <h1 id="page-title">Defterde bir <span class="setup-title-sos" aria-label="SOS"><span>S</span><span>O</span><span>S</span></span> kapışması.</h1>
+        <div class="section-heading"><h2>Sayfa teması</h2></div>
+        <div class="theme-options segmented" role="group" aria-label="Sayfa teması">
+          ${[
+            { id: 'system', label: 'Cihaz' },
+            { id: 'light', label: 'Açık' },
+            { id: 'dark', label: 'Koyu' },
+          ].map((theme) => `<button class="segment-button" type="button" data-theme-choice="${theme.id}" aria-pressed="${themePreference === theme.id}">${theme.label}</button>`).join('')}
+        </div>
+        <div class="section-heading"><h2>Kimler oynuyor?</h2></div>
         <div class="segmented" role="group" aria-label="Oyuncu sayısı">
           ${[2, 3, 4].map((count) => `<button class="segment-button" type="button" data-players="${count}" aria-pressed="${setup.playerCount === count}">${count} oyuncu</button>`).join('')}
         </div>
         <label class="ai-toggle">
           <input type="checkbox" name="ai-opponent" ${setup.aiOpponent ? 'checked' : ''} />
-          <span class="ai-toggle-copy"><strong>AI rakip ekle</strong><small>İnsan oyunculardan biri yerine bilgisayara karşı oyna.</small></span>
+          <span class="ai-toggle-copy"><strong>AI rakip ekle</strong></span>
           <span class="ai-toggle-switch" aria-hidden="true"></span>
         </label>
         <div class="ai-difficulty" ${setup.aiOpponent ? '' : 'hidden'}>
-          <div class="ai-difficulty-heading"><strong>AI seviyesi</strong><small>İstediğin zorluğu seç</small></div>
+          <div class="ai-difficulty-heading"><strong>AI seviyesi</strong></div>
           <div class="ai-difficulty-options" role="group" aria-label="AI zorluk seviyesi">
             ${[
-              { id: 'easy', title: 'Kolay', caption: 'Rahat' },
-              { id: 'medium', title: 'Orta', caption: 'Dengeli' },
-              { id: 'hard', title: 'Zor', caption: 'Taktiksel' },
-            ].map((level) => `<button class="ai-difficulty-button" type="button" data-ai-difficulty="${level.id}" aria-pressed="${setup.aiDifficulty === level.id}"><strong>${level.title}</strong><span>${level.caption}</span></button>`).join('')}
+              { id: 'easy', title: 'Kolay' },
+              { id: 'medium', title: 'Orta' },
+              { id: 'hard', title: 'Zor' },
+            ].map((level) => `<button class="ai-difficulty-button" type="button" data-ai-difficulty="${level.id}" aria-pressed="${setup.aiDifficulty === level.id}"><strong>${level.title}</strong></button>`).join('')}
           </div>
         </div>
         <div class="player-fields">${nameFields}</div>
-        <div class="section-heading"><h2>Defter boyutu</h2><small>3×3 ile 20×20 arası</small></div>
+        <div class="section-heading"><h2>Defter boyutu</h2></div>
         <div class="size-options" role="group" aria-label="Tahta boyutu">
           ${[
-            { id: 'small', rows: 6, cols: 6, title: '6 × 6', caption: 'Kısa oyun' },
-            { id: 'medium', rows: 10, cols: 10, title: '10 × 10', caption: 'Klasik' },
-            { id: 'notebook', rows: 20, cols: 20, title: 'Defter', caption: '20 × 20' },
-            { id: 'custom', rows: setup.rows, cols: setup.cols, title: 'Özel', caption: 'Kendin seç' },
-          ].map((size) => `<button class="size-option" type="button" data-size="${size.id}" aria-pressed="${setup.preset === size.id}"><strong>${size.title}</strong><span>${size.caption}</span></button>`).join('')}
+            { id: 'small', rows: 6, cols: 6, title: '6 × 6' },
+            { id: 'medium', rows: 10, cols: 10, title: '10 × 10' },
+            { id: 'notebook', rows: 20, cols: 20, title: 'Defter' },
+            { id: 'custom', rows: setup.rows, cols: setup.cols, title: 'Özel' },
+          ].map((size) => `<button class="size-option" type="button" data-size="${size.id}" aria-pressed="${setup.preset === size.id}"><strong>${size.title}</strong></button>`).join('')}
         </div>
         <div class="custom-size" ${isCustom ? '' : 'hidden'}>
           <label class="field-label">Satır
@@ -210,23 +316,19 @@ function renderSetup(): void {
             <input class="number-input" name="cols" type="number" min="3" max="20" value="${setup.cols}" />
           </label>
         </div>
-        <div class="section-heading"><h2>Defter kâğıdı</h2><small>Görünümü seç</small></div>
+        <div class="section-heading"><h2>Defter kâğıdı</h2></div>
         <div class="paper-options" role="group" aria-label="Defter kâğıdı görünümü">
           ${[
-            { id: 'classic', title: 'Klasik', caption: 'Morumsu kareler' },
-            { id: 'red-margin', title: 'Kenar çizgili', caption: 'Kırmızı marj' },
-            { id: 'soft-green', title: 'Mint', caption: 'Yeşil ton' },
-            { id: 'warm-paper', title: 'Krem', caption: 'Sıcak kâğıt' },
-          ].map((paper) => `<button class="paper-option" type="button" data-paper-style="${paper.id}" aria-pressed="${setup.paperStyle === paper.id}"><span class="paper-swatch paper-swatch-${paper.id}" aria-hidden="true"></span><strong>${paper.title}</strong><small>${paper.caption}</small></button>`).join('')}
+            { id: 'classic', title: 'Klasik' },
+            { id: 'red-margin', title: 'Kenar çizgili' },
+            { id: 'soft-green', title: 'Mint' },
+            { id: 'warm-paper', title: 'Krem' },
+          ].map((paper) => `<button class="paper-option" type="button" data-paper-style="${paper.id}" aria-pressed="${setup.paperStyle === paper.id}"><span class="paper-swatch paper-swatch-${paper.id}" aria-hidden="true"></span><strong>${paper.title}</strong></button>`).join('')}
         </div>
-        <p class="size-help">Defter seçeneği ekrana uyum sağlar; geniş tahtayı kaydırarak oynayabilirsin.</p>
         <p class="error-note" id="setup-error" role="alert"></p>
         <button class="primary-button" type="button" data-action="start">Oyunu başlat <span aria-hidden="true">→</span></button>
       </div>
       <aside class="preview-card panel" aria-label="Oyun önizlemesi">
-        <div class="preview-content"><p class="preview-title">Her kare yeni bir ihtimal.</p><p class="preview-copy">Sıranı al, harfini seç ve çizgiler arasında SOS’ları yakala.</p>
-          <div class="rule-note"><span aria-hidden="true">✳</span><span><b>S–O–S</b> yaptın mı? Bir puan al ve bir hamle daha oyna.</span></div>
-        </div>
         <div class="preview-board" style="--preview-size:${previewSize}" role="img" aria-label="S ve O harfleriyle oynanmış örnek SOS tahtası">
           ${previewCells}
           <svg class="preview-sos-lines" viewBox="0 0 12 12" preserveAspectRatio="none" aria-hidden="true">
@@ -234,11 +336,33 @@ function renderSetup(): void {
             <path class="preview-ink-o" d="M 6.5 8.5 Q 7.45 8.43 8.5 8.52 M 1.5 5.5 Q 2.45 6.45 3.5 7.5" />
           </svg>
         </div>
+        <button class="primary-button preview-online-button" type="button" data-action="open-online">Çoklu oyuncu <span aria-hidden="true">→</span></button>
+        <div class="preview-lobby-stats" aria-label="Çevrim içi oyuncu istatistikleri">
+          <div class="preview-lobby-stat"><span>Bağlı</span><strong data-lobby-stat="connected">—</strong></div>
+          <div class="preview-lobby-stat"><span>Hazır</span><strong data-lobby-stat="ready">—</strong></div>
+        </div>
+        <p class="preview-lobby-stats-status" role="status" aria-live="polite">İstatistikler yükleniyor…</p>
+        <div class="preview-qr" aria-label="Bu sayfayı mobilde aç">
+          <img class="preview-qr-image" alt="Bu sayfanın adresi için QR kodu" />
+          <div class="preview-qr-copy"><strong>Telefonda aç</strong><span class="preview-qr-status" role="status">QR hazırlanıyor…</span></div>
+        </div>
       </aside>
-    </section>`, false, false, true);
+    </section>`);
+  void renderHomeQr();
+  void updateHomeLobbyStats();
+  if (lobbyStatsTimer === null) {
+    lobbyStatsTimer = window.setInterval(() => { void updateHomeLobbyStats(); }, 30_000);
+  }
 
   app.querySelector<HTMLButtonElement>('[data-action="open-online"]')?.addEventListener('click', () => { void openOnline(); });
-  app.querySelector<HTMLButtonElement>('[data-action="show-current-qr"]')?.addEventListener('click', () => { void showCurrentPageQr(); });
+  app.querySelectorAll<HTMLButtonElement>('[data-theme-choice]').forEach((button) => {
+    button.addEventListener('click', () => {
+      setThemePreference(button.dataset.themeChoice as ThemePreference);
+      app.querySelectorAll<HTMLButtonElement>('[data-theme-choice]').forEach((option) => {
+        option.setAttribute('aria-pressed', String(option === button));
+      });
+    });
+  });
 
   app.querySelectorAll<HTMLButtonElement>('[data-players]').forEach((button) => {
     button.addEventListener('click', () => {
@@ -276,6 +400,17 @@ function renderSetup(): void {
       input.addEventListener('input', () => { playerNames[Number(input.name.split('-')[1])] = input.value; });
     }
   });
+  app.querySelectorAll<HTMLButtonElement>('[data-local-color-player]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const playerIndex = Number(button.dataset.localColorPlayer);
+      const inkColor = button.dataset.inkColor;
+      if (!Number.isInteger(playerIndex) || !isPenColor(inkColor)) return;
+      playerInkColors[playerIndex] = inkColor;
+      app.querySelectorAll<HTMLButtonElement>(`[data-local-color-player="${playerIndex}"]`).forEach((option) => {
+        option.setAttribute('aria-pressed', String(option === button));
+      });
+    });
+  });
   app.querySelector<HTMLInputElement>('[name="rows"]')?.addEventListener('input', (event) => {
     setup.rows = Number((event.currentTarget as HTMLInputElement).value);
   });
@@ -288,7 +423,7 @@ function renderSetup(): void {
       const names = playerNames.slice(0, setup.playerCount);
       const aiPlayerIndexes = setup.aiOpponent ? [setup.playerCount - 1] : [];
       if (setup.aiOpponent) names[setup.playerCount - 1] = 'Defter Ustası';
-      game = createGame(setup.rows, setup.cols, names, aiPlayerIndexes, setup.aiDifficulty, setup.paperStyle);
+      game = createGame(setup.rows, setup.cols, names, aiPlayerIndexes, setup.aiDifficulty, setup.paperStyle, playerInkColors.slice(0, setup.playerCount));
       selectedCell = null;
       moveToAnimate = null;
       statusMessage = '';
@@ -469,7 +604,8 @@ function startOnlineAiGame(): void {
   setup.paperStyle = onlineSettings.paperStyle;
   playerNames[0] = playerName;
   playerNames[1] = 'Defter Ustası';
-  game = createGame(onlineSettings.rows, onlineSettings.cols, [playerName, 'Defter Ustası'], [1], 'medium', onlineSettings.paperStyle);
+  game = createGame(onlineSettings.rows, onlineSettings.cols, [playerName, 'Defter Ustası'], [1], 'medium', onlineSettings.paperStyle,
+    [onlineInkColor, defaultPenColor(1)]);
   onlineMode = 'setup';
   selectedCell = null;
   statusMessage = '';
@@ -479,6 +615,11 @@ function startOnlineAiGame(): void {
 }
 
 function renderOnline(): void {
+  if (lobbyStatsTimer !== null) {
+    window.clearInterval(lobbyStatsTimer);
+    lobbyStatsTimer = null;
+    lobbyStatsRequest += 1;
+  }
   if (onlineMode === 'profile') {
     app.innerHTML = shell(`<section class="online-page panel">
       <button class="text-action" type="button" data-online-action="back">← Ana menü</button>
@@ -511,14 +652,19 @@ function renderOnline(): void {
   if (onlineMode === 'room' && onlineRoom) {
     const room = onlineRoom;
     const isHost = room.hostId === onlineProfile?.id;
+    const ownRoomMember = room.members.find((member) => member.id === onlineProfile?.id);
     const everyoneReady = room.members.length >= 2 && room.members.every((member) => member.ready && member.connected);
     const roomOutgoingCards = outgoingInvites.map((invite) => `<div class="invite-card"><div><strong>${escapeHtml(invite.toName)}</strong><small>Davet yanıtı bekleniyor</small></div><div class="invite-actions"><button class="secondary-button" type="button" data-online-action="cancel-invite" data-invite-id="${invite.id}">İptal et</button></div></div>`).join('');
     app.innerHTML = shell(`<section class="online-page panel room-page">
       <button class="text-action" type="button" data-online-action="lobby">← Lobi</button>
       <p class="eyebrow">Bekleme odası</p><h1>Oyuncular masada.</h1>
       <p class="online-lead">${isHost ? 'Davet bağlantısını paylaş; oyun tüm oyuncular hazır olduğunda başlayabilir.' : 'Oda sahibi oyunu başlatmadan önce hazır durumunu seç.'}</p>
-      <div class="room-member-list">${room.members.map((member, index) => `<div class="room-member"><span class="member-index">${index + 1}</span><div><strong>${escapeHtml(member.name)}${member.id === room.hostId ? ' · Oda sahibi' : ''}</strong><small>${member.connected ? member.ready ? 'Hazır' : 'Bekliyor' : 'Yeniden bağlanıyor…'}</small></div><span class="member-dot ${member.connected ? 'is-online' : ''}" aria-label="${member.connected ? 'Çevrim içi' : 'Bağlantı yok'}"></span></div>`).join('')}
+      <div class="room-member-list">${room.members.map((member, index) => {
+        const color = member.inkColor ?? defaultPenColor(index);
+        return `<div class="room-member"><span class="member-index" style="--pen-color:${color}">${index + 1}</span><div><strong>${escapeHtml(member.name)}${member.id === room.hostId ? ' · Oda sahibi' : ''}</strong><small>${member.connected ? member.ready ? 'Hazır' : 'Bekliyor' : 'Yeniden bağlanıyor…'}</small></div><span class="player-ink-dot" style="--player-ink:${color}" aria-label="${PEN_COLORS.find((option) => option.value === color)?.label ?? 'Kalem'} kalem rengi"></span><span class="member-dot ${member.connected ? 'is-online' : ''}" aria-label="${member.connected ? 'Çevrim içi' : 'Bağlantı yok'}"></span></div>`;
+      }).join('')}
       ${Array.from({ length: Math.max(0, 4 - room.members.length) }, () => '<div class="room-member room-member-empty"><span class="member-index">＋</span><div><strong>Boş koltuk</strong><small>Davet bekleniyor</small></div></div>').join('')}</div>
+      ${room.status === 'waiting' && ownRoomMember ? `<div class="room-ink-picker"><div><strong>Kalem rengin</strong><small>Oyun başlamadan istediğin rengi seç.</small></div>${renderPenColorOptions(ownRoomMember.inkColor ?? defaultPenColor(room.members.indexOf(ownRoomMember)), 'data-room-ink-color', 'Kalem rengin')}</div>` : ''}
       ${settingsControls(room.settings, !isHost)}
       <div class="online-actions">${isHost ? `<button class="secondary-button" type="button" data-online-action="create-link">Davet bağlantısı oluştur</button><button class="primary-button" type="button" data-online-action="start-room" ${everyoneReady ? '' : 'disabled'}>Oyunu başlat</button>` : `<button class="primary-button" type="button" data-online-action="ready" data-ready="${!room.members.find((member) => member.id === onlineProfile?.id)?.ready}">${room.members.find((member) => member.id === onlineProfile?.id)?.ready ? 'Hazır durumunu kaldır' : 'Hazırım'}</button>`}<button class="text-action" type="button" data-online-action="leave-room">Odadan ayrıl</button></div>
       ${roomOutgoingCards ? `<section class="room-invites"><h2>Gönderilen davetler</h2>${roomOutgoingCards}</section>` : ''}
@@ -526,6 +672,17 @@ function renderOnline(): void {
       <p class="online-status" role="status">${escapeHtml(onlineStatus || (everyoneReady ? 'Herkes hazır.' : `${room.members.length}/4 oyuncu · ${room.members.length < 2 ? 'Bir oyuncu daha davet et.' : 'Oyuncuların hazır olmasını bekliyor.'}`))}</p>
     </section>`);
     bindOnlineSettings();
+    app.querySelectorAll<HTMLButtonElement>('[data-room-ink-color]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const inkColor = button.dataset.inkColor;
+        if (!onlineRoom || !isPenColor(inkColor)) return;
+        saveOnlineInkColor(inkColor);
+        app.querySelectorAll<HTMLButtonElement>('[data-room-ink-color]').forEach((option) => {
+          option.setAttribute('aria-pressed', String(option === button));
+        });
+        onlineClient?.socket.emit('room:ink-color', { roomId: onlineRoom.id, inkColor });
+      });
+    });
     bindOnlineActions();
     return;
   }
@@ -536,6 +693,7 @@ function renderOnline(): void {
   app.innerHTML = shell(`<section class="online-page panel lobby-page">
     <button class="text-action" type="button" data-online-action="back">← Ana menü</button>
     <div class="lobby-heading"><div><p class="eyebrow">Çevrim içi lobi</p><h1>Selam, ${escapeHtml(onlineProfile?.name ?? 'oyuncu')}.</h1><p class="online-lead">${onlineConnected ? 'Bir oyun yolu seç veya bekleyen oyunculara göz at.' : 'Sunucu bağlantısı bekleniyor…'}</p></div><span class="connection-pill ${onlineConnected ? 'is-online' : ''}">${onlineConnected ? 'Bağlı' : 'Bağlanıyor'}</span></div>
+    <div class="online-ink-preference"><div><strong>Senin kalem rengin</strong><small>Maçta harflerin ve SOS çizgilerin bu renkte görünür.</small></div>${renderPenColorOptions(onlineInkColor, 'data-online-ink-color', 'Kalem rengin')}</div>
     <div class="lobby-grid">
       <section class="lobby-card"><div class="lobby-card-heading"><div><h2>Hızlı eşleşme</h2><p>Benzer ayarlarla bekleyen oyuncuyu bul.</p></div></div>
         ${settingsControls(onlineSettings)}
@@ -551,6 +709,16 @@ function renderOnline(): void {
     <p class="online-status" role="status">${escapeHtml(onlineStatus || (onlineSearching ? 'Oyuncu aranıyor…' : ''))}</p>
   </section>`);
   bindOnlineSettings();
+  app.querySelectorAll<HTMLButtonElement>('[data-online-ink-color]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const inkColor = button.dataset.inkColor;
+      if (!isPenColor(inkColor)) return;
+      saveOnlineInkColor(inkColor);
+      app.querySelectorAll<HTMLButtonElement>('[data-online-ink-color]').forEach((option) => {
+        option.setAttribute('aria-pressed', String(option === button));
+      });
+    });
+  });
   app.querySelector<HTMLInputElement>('[name="online-visible"]')?.addEventListener('change', (event) => {
     onlineVisible = (event.currentTarget as HTMLInputElement).checked;
     onlineClient?.socket.emit('presence:set', { available: onlineVisible });
@@ -569,14 +737,14 @@ function bindOnlineActions(): void {
       else if (action === 'match') {
         onlineVisible = false;
         socket?.emit('presence:set', { available: false });
-        socket?.emit('matchmaking:join', { settings: onlineSettings });
+        socket?.emit('matchmaking:join', { settings: onlineSettings, inkColor: onlineInkColor });
       }
       else if (action === 'cancel-match') socket?.emit('matchmaking:leave');
       else if (action === 'ai') startOnlineAiGame();
       else if (action === 'invite') {
         const toPlayerId = button.dataset.playerId;
         onlineVisible = false;
-        if (toPlayerId) socket?.emit('invite:send', { toPlayerId, settings: onlineSettings });
+        if (toPlayerId) socket?.emit('invite:send', { toPlayerId, settings: onlineSettings, inkColor: onlineInkColor });
         onlineStatus = 'Davet gönderildi.';
         renderOnline();
       } else if (action === 'accept' && button.dataset.inviteId) socket?.emit('invite:accept', { inviteId: button.dataset.inviteId });
@@ -585,7 +753,7 @@ function bindOnlineActions(): void {
       else if (action === 'create-link') {
         onlineVisible = false;
         socket?.emit('presence:set', { available: false });
-        socket?.emit('invite:create-link', { settings: onlineRoom?.settings ?? onlineSettings });
+        socket?.emit('invite:create-link', { settings: onlineRoom?.settings ?? onlineSettings, inkColor: onlineInkColor });
       } else if (action === 'copy-link' && onlineInviteLink) {
         if (navigator.clipboard?.writeText) {
           void navigator.clipboard.writeText(onlineInviteLink).then(() => {
@@ -637,19 +805,11 @@ function renderGame(): void {
   const lastMove = game.moves.at(-1);
   const firstEmptyIndex = game.cells.findIndex((cell) => cell === null);
   const recentlyScored = new Set((lastMove?.scoredLines ?? []).flat().map(({ row, col }) => `${row}:${col}`));
-  const completedLines = game.moves.flatMap((move) => move.scoredLines.map((line) => ({ line, letter: move.letter })));
-  const scoreLineMarkup = completedLines.map(({ line, letter }) => {
-    const x1 = line[0].col + 0.5;
-    const y1 = line[0].row + 0.5;
-    const x2 = line[2].col + 0.5;
-    const y2 = line[2].row + 0.5;
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const length = Math.hypot(dx, dy);
-    const wobble = 0.025;
-    const controlX = (x1 + x2) / 2 - (dy / length) * wobble;
-    const controlY = (y1 + y2) / 2 + (dx / length) * wobble;
-    return `<path class="sos-line ink-${letter.toLowerCase()}" d="M ${x1} ${y1} Q ${controlX} ${controlY} ${x2} ${y2}" />`;
+  const playerInkById = new Map(game.players.map((player, index) => [player.id, player.inkColor ?? defaultPenColor(index)]));
+  const getPlayerInkColor = (playerId: string): PenColor => playerInkById.get(playerId) ?? defaultPenColor(0);
+  const completedLines = game.moves.flatMap((move) => move.scoredLines.map((line) => ({ line, inkColor: getPlayerInkColor(move.playerId) })));
+  const scoreLineMarkup = completedLines.map(({ line, inkColor }) => {
+    return `<path class="sos-line" style="--player-ink:${inkColor}" d="${handDrawnSosPath(line)}" />`;
   }).join('');
   const scoreLinesSvg = completedLines.length > 0
     ? `<svg class="sos-lines" viewBox="0 0 ${game.cols} ${game.rows}" preserveAspectRatio="none" aria-hidden="true">${scoreLineMarkup}</svg>`
@@ -665,11 +825,12 @@ function renderGame(): void {
     const classes = ['cell', isSelected ? 'selected' : '', isLast ? 'last-move' : '', isWriting ? 'writing' : '', recentlyScored.has(`${row}:${col}`) ? 'scored' : ''].filter(Boolean).join(' ');
     const label = cell ? `Satır ${row + 1}, sütun ${col + 1}: ${cell.letter}, ${game!.players[ownerIndexes.get(cell.playerId)! - 1].name}` : `Satır ${row + 1}, sütun ${col + 1}: boş`;
     const stroke = strokesByCell.get(index);
+    const inkColor = cell ? getPlayerInkColor(cell.playerId) : getPlayerInkColor(activePlayer.id);
     const letterMarkup = stroke
-      ? `<svg class="cell-handwriting ink-${cell?.letter.toLowerCase()}" viewBox="0 0 1 1" aria-hidden="true"><path d="${stroke.map((point, pointIndex) => `${pointIndex === 0 ? 'M' : 'L'} ${point.x.toFixed(3)} ${point.y.toFixed(3)}`).join(' ')}" /></svg>`
-      : cell ? `<span class="cell-letter ink-${cell.letter.toLowerCase()}" aria-hidden="true">${cell.letter}</span>` : '';
+      ? `<svg class="cell-handwriting" style="--player-ink:${inkColor}" viewBox="0 0 1 1" aria-hidden="true"><path d="${stroke.map((point, pointIndex) => `${pointIndex === 0 ? 'M' : 'L'} ${point.x.toFixed(3)} ${point.y.toFixed(3)}`).join(' ')}" /></svg>`
+      : cell ? `<span class="cell-letter" style="--player-ink:${inkColor}" aria-hidden="true">${cell.letter}</span>` : '';
     return `<button class="${classes}" type="button" role="gridcell" tabindex="${isSelected || (!selectedCell && index === firstEmptyIndex) ? 0 : -1}" data-row="${row}" data-col="${col}" aria-label="${escapeHtml(label)}" aria-selected="${isSelected}" ${cell || game!.phase === 'finished' || game!.players[game!.currentPlayerIndex].isAI || (isOnlineGame && (!isOnlineTurn || !onlineConnected || onlineMovePending)) ? 'disabled' : ''}>
-      ${cell ? `${letterMarkup}<span class="cell-owner owner-${ownerIndexes.get(cell.playerId)}" aria-hidden="true"></span>` : ''}
+      ${cell ? `${letterMarkup}<span class="cell-owner" style="--player-ink:${inkColor}" aria-hidden="true"></span>` : ''}
     </button>`;
   }).join('');
   const winner = getWinner(game);
@@ -704,13 +865,13 @@ function renderGame(): void {
         <aside class="sidebar panel" aria-label="Oyuncu skorları">
           <h2 class="sidebar-title">Skor tablosu</h2>
           <div class="player-list">${game.players.map((player, index) => `<div class="player-card ${index === game!.currentPlayerIndex && game!.phase === 'playing' ? 'active' : ''}" aria-current="${index === game!.currentPlayerIndex && game!.phase === 'playing' ? 'step' : 'false'}">
-            <div class="player-name-wrap"><div class="player-name">${escapeHtml(player.name)}</div><div class="player-turn">${player.isAI ? `AI · ${aiDifficultyLabels[player.aiDifficulty ?? 'medium']}` : index === game!.currentPlayerIndex && game!.phase === 'playing' ? 'Sıra sende' : `${index + 1}. oyuncu`}</div></div><div class="player-score" aria-label="${player.score} puan">${player.score}</div>
+            <div class="player-name-wrap"><span class="player-ink-dot" style="--player-ink:${getPlayerInkColor(player.id)}" aria-label="${PEN_COLORS.find((option) => option.value === getPlayerInkColor(player.id))?.label ?? 'Kalem'} kalem rengi"></span><div><div class="player-name">${escapeHtml(player.name)}</div><div class="player-turn">${player.isAI ? `AI · ${aiDifficultyLabels[player.aiDifficulty ?? 'medium']}` : index === game!.currentPlayerIndex && game!.phase === 'playing' ? 'Sıra sende' : `${index + 1}. oyuncu`}</div></div></div><div class="player-score" aria-label="${player.score} puan">${player.score}</div>
           </div>`).join('')}</div>
           <div class="turn-callout" aria-live="polite" ${game.phase === 'finished' ? 'hidden' : ''}><strong>${selectedCell ? 'Harfini seç' : activePlayer.isAI ? 'AI hamlesi' : isOnlineGame && !onlineConnected ? 'Bağlantı kesildi' : 'Nasıl oynanır'}</strong>${escapeHtml(onlineMovePending ? 'Hamle sunucuya gönderiliyor…' : onlineStatus || turnText)}</div>
         </aside>
         <section class="board-panel panel paper-${game.paperStyle ?? 'classic'}" aria-label="Oyun tahtası" tabindex="-1">
           <div class="paper-margin-line" aria-hidden="true"></div>
-          <div class="board-meta"><span>Kareli sayfa</span><span>${game.rows * game.cols - moveCount} boş kare</span></div>
+          <div class="board-meta"><span>Kareli sayfa</span><span class="stylus-indicator" role="status" ${drawingInputStatus ? '' : 'hidden'}>${escapeHtml(drawingInputStatus)}</span><span>${game.rows * game.cols - moveCount} boş kare</span></div>
           <div class="board-scroll"><div class="board" role="grid" aria-label="${game.rows} satır ve ${game.cols} sütunlu SOS tahtası" aria-rowcount="${game.rows}" aria-colcount="${game.cols}" style="--cols:${game.cols}">${cells}${scoreLinesSvg}</div></div>
           <p class="status-line" role="status" aria-live="polite">${escapeHtml(statusMessage || (lastMove?.scoredLines.length ? `${lastMove.scoredLines.length} SOS! ${activePlayer.name} bir kez daha oynuyor.` : ''))}</p>
         </section>
@@ -720,7 +881,7 @@ function renderGame(): void {
         <div class="letter-options" role="group" aria-label="Aktif harf seçimi"><button class="letter-button" type="button" data-letter="S" aria-label="S harfini seç" aria-pressed="${activeLetter === 'S'}" ${canChooseLetter ? '' : 'disabled'}>S</button><button class="letter-button" type="button" data-letter="O" aria-label="O harfini seç" aria-pressed="${activeLetter === 'O'}" ${canChooseLetter ? '' : 'disabled'}>O</button></div>
         ${isOnlineGame ? `<button class="dock-undo" type="button" data-action="leave-online" aria-label="Çevrim içi odadan ayrıl"><span aria-hidden="true">↗</span><small>Ayrıl</small></button>` : `<button class="dock-undo" type="button" data-action="undo" aria-label="Son hamleyi geri al" ${moveCount === 0 ? 'disabled' : ''}><span aria-hidden="true">↶</span><small>Geri al</small></button>`}
       </div>
-      ${isGameMenuOpen ? `<div class="game-overlay" data-overlay="menu"><section class="game-dialog game-menu-sheet" role="dialog" aria-modal="true" aria-labelledby="game-menu-title" tabindex="-1"><div class="sheet-handle" aria-hidden="true"></div><header class="dialog-header"><div><p class="eyebrow">Oyun duraklatıldı</p><h2 id="game-menu-title">Oyun menüsü</h2></div><button class="dialog-close" type="button" data-action="close-menu" aria-label="Menüyü kapat">×</button></header><button class="menu-action menu-action-primary" type="button" data-action="close-menu"><span>Oyuna dön</span><span aria-hidden="true">▶</span></button>${isOnlineGame ? `<button class="menu-action menu-action-danger" type="button" data-action="leave-online"><span>Odadan ayrıl</span><span aria-hidden="true">↗</span></button>` : `<button class="menu-action" type="button" data-action="undo" ${moveCount === 0 ? 'disabled' : ''}><span>Son hamleyi geri al</span><span aria-hidden="true">↶</span></button><button class="menu-action menu-action-danger" type="button" data-action="request-new"><span>Yeni oyun kur</span><span aria-hidden="true">＋</span></button>`}</section></div>` : ''}
+      ${isGameMenuOpen ? `<div class="game-overlay" data-overlay="menu"><section class="game-dialog game-menu-sheet" role="dialog" aria-modal="true" aria-labelledby="game-menu-title" tabindex="-1"><div class="sheet-handle" aria-hidden="true"></div><header class="dialog-header"><div><p class="eyebrow">Oyun duraklatıldı</p><h2 id="game-menu-title">Oyun menüsü</h2></div><button class="dialog-close" type="button" data-action="close-menu" aria-label="Menüyü kapat">×</button></header><div class="section-heading"><h2>Sayfa teması</h2><small>Bu cihaz için</small></div><div class="theme-options segmented" role="group" aria-label="Sayfa teması">${[{ id: 'system', label: 'Cihaz' }, { id: 'light', label: 'Açık' }, { id: 'dark', label: 'Koyu' }].map((theme) => `<button class="segment-button" type="button" data-game-theme-choice="${theme.id}" aria-pressed="${themePreference === theme.id}">${theme.label}</button>`).join('')}</div><button class="menu-action menu-action-primary" type="button" data-action="close-menu"><span>Oyuna dön</span><span aria-hidden="true">▶</span></button>${isOnlineGame ? `<button class="menu-action menu-action-danger" type="button" data-action="leave-online"><span>Odadan ayrıl</span><span aria-hidden="true">↗</span></button>` : `<button class="menu-action" type="button" data-action="undo" ${moveCount === 0 ? 'disabled' : ''}><span>Son hamleyi geri al</span><span aria-hidden="true">↶</span></button><button class="menu-action menu-action-danger" type="button" data-action="request-new"><span>Yeni oyun kur</span><span aria-hidden="true">＋</span></button>`}</section></div>` : ''}
       ${isNewGameConfirmOpen ? `<div class="game-overlay" data-overlay="confirm"><section class="game-dialog confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="new-game-title" tabindex="-1"><p class="eyebrow">Yeni oyun</p><h2 id="new-game-title">Bu oyundan çıkılsın mı?</h2><p>Mevcut tahta kapatılacak. Bu işlem geri alınamaz.</p><div class="dialog-actions"><button class="secondary-button" type="button" data-action="cancel-new">Oyuna dön</button><button class="primary-button" type="button" data-action="confirm-new">Yeni oyun kur</button></div></section></div>` : ''}
       ${game.phase === 'finished' && !isNewGameConfirmOpen ? `<div class="game-overlay result-overlay"><section class="game-dialog result-dialog" role="dialog" aria-modal="true" aria-labelledby="result-title" tabindex="-1"><div class="result-medal" aria-hidden="true">${winner ? '★' : '='}</div><p class="eyebrow">Oyun tamamlandı</p><h2 id="result-title">${escapeHtml(leadText)}</h2><div class="result-scores">${game.players.map((player) => `<div><span>${escapeHtml(player.name)}</span><strong>${player.score}</strong></div>`).join('')}</div>${isOnlineGame ? '<button class="primary-button" type="button" data-action="leave-online">Lobiye dön</button>' : '<button class="primary-button" type="button" data-action="rematch">Aynı ayarlarla tekrar oyna</button><button class="text-action" type="button" data-action="request-new">Yeni oyun kur</button>'}</section></div>` : ''}
     </section>`, isOnlineGame, true);
@@ -730,35 +891,64 @@ function renderGame(): void {
   const activeDialog = dialogs.item(dialogs.length - 1);
   (activeDialog?.querySelector<HTMLButtonElement>('button:not(:disabled)') ?? activeDialog)?.focus();
 
+  app.querySelectorAll<HTMLButtonElement>('[data-game-theme-choice]').forEach((button) => {
+    button.addEventListener('click', () => {
+      setThemePreference(button.dataset.gameThemeChoice as ThemePreference);
+      app.querySelectorAll<HTMLButtonElement>('[data-game-theme-choice]').forEach((option) => {
+        option.setAttribute('aria-pressed', String(option === button));
+      });
+    });
+  });
+
   const boardElement = app.querySelector<HTMLElement>('.board');
   boardElement?.addEventListener('pointerdown', (event) => {
     const pointer = event as PointerEvent;
     const cell = (pointer.target as Element).closest<HTMLButtonElement>('.cell');
-    if (!pointer.isPrimary || pointer.pointerType === 'touch' || pointer.button !== 0 || !cell || cell.disabled) return;
+    if (!canStartStroke(pointer.pointerType, pointer.isPrimary) || pointer.button !== 0 || !cell || cell.disabled || activeStroke) return;
+    const inputLabel = isStylusPointer(pointer.pointerType) ? 'Kalem' : pointer.pointerType === 'touch' ? 'Dokunma' : 'Fare';
+    drawingInputStatus = `${inputLabel} algılandı`;
+    const indicator = app.querySelector<HTMLElement>('.stylus-indicator');
+    if (indicator) {
+      indicator.textContent = drawingInputStatus;
+      indicator.hidden = false;
+    }
     const bounds = cell.getBoundingClientRect();
     const point = pointerToCellPoint(pointer, bounds);
     const preview = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     preview.classList.add('stroke-preview');
+    preview.style.setProperty('--player-ink', getPlayerInkColor(activePlayer.id));
     preview.setAttribute('viewBox', '0 0 1 1');
     preview.setAttribute('aria-hidden', 'true');
     const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
     preview.append(path);
+    const previewPathData = `M ${point.x.toFixed(3)} ${point.y.toFixed(3)}`;
+    path.setAttribute('d', previewPathData);
     cell.append(preview);
-    activeStroke = { cell, pointerId: pointer.pointerId, points: [point], moved: false, preview, path, width: bounds.width, height: bounds.height };
+    activeStroke = { cell, pointerId: pointer.pointerId, pointerType: pointer.pointerType, points: [point], moved: false, preview, path, previewPathData, width: bounds.width, height: bounds.height };
     cell.setPointerCapture(pointer.pointerId);
   });
   boardElement?.addEventListener('pointermove', (event) => {
     const pointer = event as PointerEvent;
     if (!activeStroke || activeStroke.pointerId !== pointer.pointerId) return;
-    const point = pointerToCellPoint(pointer, activeStroke.cell.getBoundingClientRect());
-    const first = activeStroke.points[0];
-    if (!activeStroke.moved && Math.hypot((point.x - first.x) * activeStroke.width, (point.y - first.y) * activeStroke.height) >= 4) {
-      activeStroke.moved = true;
+    let samples: PointerEvent[] = [];
+    try {
+      samples = pointer.getCoalescedEvents?.() ?? [];
+    } catch {
+      // Some mobile browsers expose this API but can fail to provide coalesced samples.
     }
-    const previous = activeStroke.points.at(-1)!;
-    if (Math.hypot(point.x - previous.x, point.y - previous.y) >= 0.008 && activeStroke.points.length < 300) {
-      activeStroke.points.push(point);
-      updateStrokePreview(activeStroke.path, activeStroke.points);
+    for (const sample of [...samples, pointer]) {
+      const point = pointerToCellPoint(sample, activeStroke.cell.getBoundingClientRect());
+      const first = activeStroke.points[0];
+      if (!activeStroke.moved && Math.hypot((point.x - first.x) * activeStroke.width, (point.y - first.y) * activeStroke.height) >= 2.5) {
+        activeStroke.moved = true;
+      }
+      const stroke = activeStroke;
+      const previous = stroke.points.at(-1)!;
+      if (shouldAppendStrokePoint(previous, point, stroke.width, stroke.height) && stroke.points.length < MAX_STROKE_POINTS) {
+        stroke.points.push(point);
+        stroke.previewPathData += ` L ${point.x.toFixed(3)} ${point.y.toFixed(3)}`;
+        stroke.path.setAttribute('d', stroke.previewPathData);
+      }
     }
   });
   boardElement?.addEventListener('pointerup', (event) => {
@@ -767,7 +957,10 @@ function renderGame(): void {
     const stroke = activeStroke;
     const point = pointerToCellPoint(pointer, stroke.cell.getBoundingClientRect());
     const previous = stroke.points.at(-1)!;
-    if (Math.hypot(point.x - previous.x, point.y - previous.y) >= 0.004 && stroke.points.length < 300) stroke.points.push(point);
+    if (!stroke.moved && Math.hypot((point.x - stroke.points[0].x) * stroke.width, (point.y - stroke.points[0].y) * stroke.height) >= 2.5) {
+      stroke.moved = true;
+    }
+    if (shouldAppendStrokePoint(previous, point, stroke.width, stroke.height) && stroke.points.length < MAX_STROKE_POINTS) stroke.points.push(point);
     activeStroke = null;
     if (!stroke.moved) {
       stroke.preview.remove();
@@ -796,6 +989,7 @@ function renderGame(): void {
 
   app.querySelectorAll<HTMLButtonElement>('[data-row][data-col]').forEach((button) => {
     button.addEventListener('click', () => {
+      if (activeStroke?.pointerType === 'pen') return;
       if (clickToSuppress === button) {
         clickToSuppress = null;
         return;
@@ -956,12 +1150,13 @@ function pointerToCellPoint(pointer: PointerEvent, bounds: DOMRect): StrokePoint
   };
 }
 
-function updateStrokePreview(path: SVGPathElement, points: StrokePoint[]): void {
-  path.setAttribute('d', points.map((point, index) => `${index === 0 ? 'M' : 'L'} ${point.x.toFixed(3)} ${point.y.toFixed(3)}`).join(' '));
-}
-
 function normalizeStroke(points: StrokePoint[]): StrokePoint[] {
-  return points.map(({ x, y }) => ({ x: Number(x.toFixed(4)), y: Number(y.toFixed(4)) }));
+  const sampleCount = Math.min(points.length, 300);
+  return Array.from({ length: sampleCount }, (_, index) => {
+    const pointIndex = sampleCount <= 1 ? 0 : Math.round(index * (points.length - 1) / (sampleCount - 1));
+    const point = points[pointIndex]!;
+    return { x: Number(point.x.toFixed(4)), y: Number(point.y.toFixed(4)) };
+  });
 }
 
 function scheduleAiMove(): void {
@@ -1037,7 +1232,6 @@ async function toggleFullscreen(): Promise<void> {
   if (onlineViewportFallback && !document.fullscreenElement) {
     onlineViewportFallback = false;
     shellElement.classList.remove('app-shell-online-game', 'online-viewport-fallback');
-    shellElement.querySelector<HTMLElement>('header.topbar')?.removeAttribute('hidden');
     renderGame();
     return;
   }
@@ -1058,7 +1252,6 @@ async function toggleFullscreen(): Promise<void> {
   }
   if (onlineViewportFallback) {
     shellElement.classList.add('app-shell-online-game', 'online-viewport-fallback');
-    shellElement.querySelector<HTMLElement>('header.topbar')?.setAttribute('hidden', '');
   }
   syncFullscreenControls();
   const status = app.querySelector<HTMLElement>('.status-line');
@@ -1069,9 +1262,7 @@ function syncFullscreenControls(): void {
   isFullscreen = Boolean(document.fullscreenElement);
   const shellElement = app.querySelector<HTMLElement>('.app-shell-game');
   if (shellElement && onlineMode !== 'playing' && !onlineViewportFallback) {
-    const header = shellElement.querySelector<HTMLElement>('header.topbar');
     shellElement.classList.toggle('app-shell-online-game', isFullscreen);
-    if (header) header.hidden = isFullscreen;
   }
   const button = app.querySelector<HTMLButtonElement>('[data-action="fullscreen"]');
   if (!button) return;
