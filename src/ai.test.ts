@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { chooseAIMove } from './ai';
-import { createGame, isValidGameState, type Cell } from './game';
+import { chooseAIMove } from './ai.js';
+import { createGame, isValidGameState, type Cell } from './game.js';
 
 describe('SOS AI rakibi', () => {
   it('bulabildiği SOS hamlesini diğer hamlelere tercih eder', () => {

@@ -6,7 +6,17 @@ Mevcut SOS oyununu aynı cihazda oynanan deneyimden, çevrim içi 2–4 oyunculu
 
 Aktif oyun görünümü isteğe bağlı gerçek tam ekranı desteklemeli. Oyun sırasında uygulama başlığı, tanıtım metinleri, lobi veya yan paneller görünmemeli; yalnızca oyun yüzeyi (tahta, gerekli skor/sıra bilgisi ve oyun kontrolleri) kalmalı. Telefonda tek ekran içinde, kaydırmasız ve dokunmaya uygun kullanım hedeflenmeli.
 
-Bu belge yeni özellikler için uygulama planıdır; kod değişikliği içermez. Mevcut yerel oyun ve mobil arayüz planları başlangıç noktasıdır.
+Bu belge özellik kapsamı ve kabul ölçütlerini tanımlar. Uygulama iskeleti eklendi; üretim sunucusu/DB dağıtımı ve iki gerçek tarayıcıyla uçtan uca doğrulama bu kod değişikliğinin dışındadır.
+
+## Uygulama durumu
+
+- Express + Socket.IO API, PostgreSQL migration’ı ve yerel bellek tabanlı geliştirme deposu eklendi. Üretimde `DATABASE_URL` zorunludur; GitHub Pages API barındırmaz.
+- Konuk oturumu `HttpOnly` çerezle doğrulanır. Socket bağlantısında oturum ve tam `Origin` kontrolü; API/Socket hız sınırları, sıkı Zod payload şemaları, güvenlik başlıkları ve sunucu tarafı oda üyeliği/hamle doğrulaması vardır.
+- Lobi; oynama görünürlüğü, aynı ayarlarla hızlı eşleşme, oyuncuya davet, süreli tek kullanımlık davet bağlantısı, hazır odası ve oda ayarlarını destekler. Hızlı eşleşme iki oyuncuyu eşler; davet odaları 2–4 oyuncuya kadar çıkar.
+- Her kabul edilmiş çevrim içi hamle sunucuda uygulanır; `moveId` kayıtları snapshot’ta tutulur ve tekrar gönderim yeni hamle oluşturmaz. Çevrim içi undo kapalıdır.
+- Oyuncu bulunamadığında lobi üzerinden mevcut yerel AI motoruna geçilebilir. AI hamleleri bu modda yerel istemcide kalır; insan eşleşme kuyruğuna AI eklenmez.
+- Bekleme odası/aktif oyun görünümü, reconnect snapshot’ı, kısa kopma toleransı ve isteğe bağlı gerçek tam ekran + viewport görünümü eklendi.
+- Doğrulama kapsamı: oyun servisi güvenlik testleri dahil `npm test` ve `npm run build`. Gerçek PostgreSQL, TLS, tarayıcılar arası socket bağlantısı ve mobil cihaz testi dağıtım öncesi ayrıca yapılmalıdır.
 
 ## 2. Mevcut proje ve etki
 
@@ -105,6 +115,8 @@ Bu belge yeni özellikler için uygulama planıdır; kod değişikliği içermez
 - İlk dağıtım tek sunucu örneğiyle başlayabilir; konuk profilleri, davetler ve oda/oyun snapshot’ları için PostgreSQL baştan kullanılır. Presence ilk sürümde sunucunun belleğinde tutulabilir. Yatay ölçekleme gerekirse Redis tabanlı Socket.IO adapter/presence ve oda yönlendirme eklenir.
 - Ön uç statik olarak ayrı yayımlanabilir; API ve socket uçları HTTPS/WSS olmalı, CORS yalnızca izin verilen web kökenlerine açılmalı.
 
+Yerel geliştirme `npm run dev` ile Vite ve API’yi birlikte çalıştırır. Üretim için `npm run build` hem `dist/` statik dosyalarını hem `dist-server/` Node çıktısını hazırlar; API ayrıca PostgreSQL ile HTTPS arkasında barındırılmalıdır. Farklı site kökenlerinde `VITE_ONLINE_SERVER_URL`, tam `ALLOWED_ORIGINS`, `SESSION_COOKIE_SAMESITE=none` ve TLS gerekir. Yalnızca GitHub Pages’te yayımlanan istemci çevrim içi servisi çalıştırmaya yetmez.
+
 ### Kalıcı veri ve presence
 
 - MVP veri varlıkları (PostgreSQL): `GuestProfile` (takma ad, sunucu kimliği, görünürlük tercihi), `Room` (ayarlar, oyuncu yuvaları, durum), `Invite` (gönderen, alıcı, oda, durum, sona erme zamanı), `GameSnapshot`/`Move` (sunucu sıralı oyun durumu ve hamleler). Şema değişiklikleri migration’larla yönetilir.
@@ -117,7 +129,7 @@ Bu belge yeni özellikler için uygulama planıdır; kod değişikliği içermez
 Olay adları taslak niteliğindedir; implementasyon öncesi tipli şema olarak sabitlenmelidir.
 
 | İstemci → sunucu | Sunucu → istemci | Amaç |
-|---|---|---|
+| --- | --- | --- |
 | `profile:update`, `presence:set` | `presence:list`, `presence:changed` | Takma ad ve listede görünür olma |
 | `matchmaking:join`, `matchmaking:leave` | `matchmaking:status`, `matchmaking:matched` | Hızlı eşleşme kuyruğu |
 | `invite:send`, `invite:accept`, `invite:decline`, `invite:cancel` | `invite:received`, `invite:updated`, `room:joined` | İstek yaşam döngüsü |
@@ -132,7 +144,7 @@ Her oyun hamlesi `roomId`, benzersiz `moveId`, satır/sütun ve S/O harfini taş
 Çevrim içi sürüm için tehdit modeli en az aşağıdaki saldırı sınıflarını kapsamalı. Sunucu güvenilir otoritedir; istemci arayüzü veya tarayıcıda saklanan değerler güven sınırı değildir.
 
 | Tehdit/saldırı sınıfı | Planlanan savunma |
-|---|---|
+| --- | --- |
 | Sahte hamle, sıra/puan/oyuncu kimliği değiştirme, istek tekrarı | Oturum ve oda üyeliğini sunucuda doğrula; sıra, koordinat, harf, boş hücre ve oyun aşamasını sunucuda yeniden denetle. İstemciden gelen skor/state kabul etme. `moveId` ve `revision` ile yinelenen/eski istekleri etkisizleştir; AI hamlelerini de sunucuda uygula. |
 | Odaya yetkisiz katılma veya oda kimliklerini tahmin etme | Rastgele, yüksek entropili oda/davet kimlikleri kullan; oda kimliğini tek başına yetki kabul etme. Her olayda oda üyeliği ve rolü doğrula; davetleri süreli ve tek kullanımlık yap, belirteçleri sunucuda hash’li sakla ve iptal edilebilir kıl. |
 | Konuk oturumu çalma/ele geçirme | Oturum belirtecini `HttpOnly; Secure` çerezde tut, URL/localStorage/loglardan uzak tut; TLS zorunlu, süre ve yenileme politikası belirli olsun, çıkışta geçersizleştir. WebSocket handshake’de oturumu doğrula; `Origin` kontrolü uygula. Kalıcı hesap gelirse ayrı tehdit incelemesi yap. |
@@ -204,7 +216,7 @@ Ek kontroller:
 ## 12. Önerilen ürün varsayılanları ve açık kararlar
 
 | Konu | Öneri |
-|---|---|
+| --- | --- |
 | İlk çevrim içi oyuncu kimliği | Hesapsız konuk profil + doğrulanmış sunucu oturumu; kalıcı arkadaş sistemi sonraki aşama |
 | Bekleyen liste kapsamı | Yalnızca çevrim içi, görünürlüğü açık ve başka odada olmayan oyuncular |
 | İlk oda boyutu | Oyun kurallarındaki gibi 2–4; oda sahibi eksik koltukları AI ile doldurmayı seçebilir |
@@ -219,3 +231,7 @@ Ek kontroller:
 
 - İlk ürün kapsamı ve yerel oyun kuralları: [sos-game-plan.md](sos-game-plan.md)
 - Mobil arayüzün mevcut düzenleme planı: [mobile-game-ui-plan.md](mobile-game-ui-plan.md). Bu çevrim içi plan, aktif oyun sırasında gösterilecek öğeler ve tam ekran beklentileri bakımından mobil plandaki daha geniş oyun kabuğu yaklaşımının önüne geçer.
+
+## 14. Yayın notu
+
+Uygulama kaynak kodunda çevrim içi özellikler ve yerel doğrulama bulunur. Herkese açık çevrim içi oyun için API, PostgreSQL ve HTTPS ayrıca dağıtılmalı; istemci doğru API adresiyle derlenmelidir.

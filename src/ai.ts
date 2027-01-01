@@ -1,4 +1,4 @@
-import { type AIDifficulty, type GameState, type Letter } from './game';
+import { type AIDifficulty, type GameState, type Letter } from './game.js';
 
 export interface AIMove {
   row: number;

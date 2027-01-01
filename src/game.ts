@@ -1,4 +1,4 @@
-import type { StrokePoint } from './handwriting';
+import type { StrokePoint } from './handwriting.js';
 
 export type Letter = 'S' | 'O';
 export type GamePhase = 'playing' | 'finished';

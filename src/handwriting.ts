@@ -20,7 +20,8 @@ export function recognizeLetter(points: StrokePoint[]): 'S' | 'O' | null {
 
   const closure = Math.hypot(points[0].x - points.at(-1)!.x, points[0].y - points.at(-1)!.y);
   const aspectRatio = Math.min(width, height) / Math.max(width, height);
-  if (closure <= Math.max(0.12, diagonal * 0.24) && aspectRatio >= 0.42 && pathLength >= diagonal * 1.35) {
+  const isLoop = closure <= Math.max(0.12, diagonal * 0.42);
+  if (isLoop && aspectRatio >= 0.42 && pathLength >= diagonal * 1.35) {
     return 'O';
   }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createGame, findSosCreatedAt, getWinner, isValidGameState, playMove, undoMove, type Cell } from './game';
+import { createGame, findSosCreatedAt, getWinner, isValidGameState, playMove, undoMove, type Cell } from './game.js';
 
 function lineCells(row: number, col: number, rowStep: number, colStep: number): (Cell | null)[] {
   const cells: (Cell | null)[] = Array.from({ length: 25 }, () => null);

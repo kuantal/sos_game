@@ -1,9 +1,12 @@
 import './styles.css';
-import { chooseAIMove } from './ai';
-import { createGame, getWinner, isValidGameState, playMove, undoMove, type AIDifficulty, type GameState, type Letter, type PaperStyle } from './game';
-import { recognizeLetter, type StrokePoint } from './handwriting';
+import { chooseAIMove } from './ai.js';
+import { createGame, getWinner, isValidGameState, playMove, undoMove, type AIDifficulty, type GameState, type Letter, type PaperStyle } from './game.js';
+import { recognizeLetter, type StrokePoint } from './handwriting.js';
+import { OnlineClient } from './online.js';
+import type { InviteNotice, PublicPlayer, RoomSettings, RoomSnapshot } from './online-types.js';
 
 const STORAGE_KEY = 'sos-notebook-game-v1';
+const ONLINE_ROOM_KEY = 'sos-online-room-v1';
 const app = document.querySelector<HTMLDivElement>('#app')!;
 
 let game: GameState | null = loadGame();
@@ -19,6 +22,39 @@ let aiTimer: number | null = null;
 let moveToAnimate: number | null = null;
 let isGameMenuOpen = false;
 let isNewGameConfirmOpen = false;
+type OnlineMode = 'setup' | 'profile' | 'lobby' | 'room' | 'playing';
+let onlineMode: OnlineMode = 'setup';
+let onlineClient: OnlineClient | null = null;
+let onlineProfile: { id: string; name: string } | null = null;
+let onlineConnected = false;
+let onlineStatus = '';
+let onlinePlayers: PublicPlayer[] = [];
+let onlineInvites: InviteNotice[] = [];
+let outgoingInvites: Array<{ id: string; toPlayerId: string; toName: string; expiresAt: number }> = [];
+let onlineRoom: RoomSnapshot | null = null;
+let onlineSearching = false;
+let onlineVisible = false;
+let onlineSettings: RoomSettings = { rows: 10, cols: 10, paperStyle: 'classic' };
+let onlineMovePending = false;
+let onlineViewportFallback = false;
+let isFullscreen = false;
+let pendingInviteToken: string | null = null;
+let onlineInviteLink: string | null = null;
+let lastFullscreenChangeAt = 0;
+
+function shell(content: string, cleanGame = false, gameSurface = false): string {
+  const immersiveClass = cleanGame || (gameSurface && (isFullscreen || onlineViewportFallback));
+  return `<div class="app-shell${gameSurface ? ' app-shell-game' : ''}${immersiveClass ? ' app-shell-online-game' : ''}${onlineViewportFallback && gameSurface ? ' online-viewport-fallback' : ''}">
+    ${cleanGame ? '' : `<header class="topbar">
+      <a class="brand" href="#" aria-label="SOS oyunu ana sayfa">
+        <span class="brand-mark" aria-hidden="true">S.O.S</span>
+        <span class="brand-copy"><strong>Kareli Defter</strong><span>Arkadaşlarla SOS</span></span>
+      </a>
+      <span class="top-note">Bir kalem, bir kareli sayfa, bolca dikkat.</span>
+    </header>`}
+    <main>${content}</main>
+  </div>`;
+}
 
 const aiDifficultyLabels: Record<AIDifficulty, string> = {
   easy: 'Kolay',
@@ -44,7 +80,7 @@ function loadGame(): GameState | null {
 }
 
 function saveGame(): void {
-  if (!game) return;
+  if (!game || onlineMode === 'playing') return;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(game));
   } catch {
@@ -56,19 +92,6 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   })[char] ?? char);
-}
-
-function shell(content: string): string {
-  return `<div class="app-shell">
-    <header class="topbar">
-      <a class="brand" href="#" aria-label="SOS oyunu ana sayfa">
-        <span class="brand-mark" aria-hidden="true">S.O.S</span>
-        <span class="brand-copy"><strong>Kareli Defter</strong><span>Arkadaşlarla SOS</span></span>
-      </a>
-      <span class="top-note">Bir kalem, bir kareli sayfa, bolca dikkat.</span>
-    </header>
-    <main>${content}</main>
-  </div>`;
 }
 
 function renderSetup(): void {
@@ -101,6 +124,10 @@ function renderSetup(): void {
     </label>`).join('');
   const isCustom = setup.preset === 'custom';
   app.innerHTML = shell(`
+    <section class="online-entry panel" aria-label="Çevrim içi oyun">
+      <div><p class="eyebrow">Arkadaşlarınla oyna</p><h2>Çevrim içi SOS masası</h2><p>Bekleyen oyuncuları gör, davet gönder veya hızlı eşleşmeye katıl. İstersen tek dokunuşla yapay zekâya karşı oyna.</p></div>
+      <button class="primary-button" type="button" data-action="open-online">Lobiye gir <span aria-hidden="true">→</span></button>
+    </section>
     <section class="setup-layout" aria-labelledby="page-title">
       <div class="setup-card panel">
         <p class="eyebrow">Kalemini kap, sıranı bekle</p>
@@ -170,6 +197,8 @@ function renderSetup(): void {
       </aside>
     </section>`);
 
+  app.querySelector<HTMLButtonElement>('[data-action="open-online"]')?.addEventListener('click', () => { void openOnline(); });
+
   app.querySelectorAll<HTMLButtonElement>('[data-players]').forEach((button) => {
     button.addEventListener('click', () => {
       setup.playerCount = Number(button.dataset.players);
@@ -233,6 +262,308 @@ function renderSetup(): void {
   });
 }
 
+function ensureOnlineClient(): OnlineClient {
+  if (onlineClient) return onlineClient;
+  onlineClient = new OnlineClient();
+  const socket = onlineClient.socket;
+  socket.on('connect', () => {
+    onlineConnected = true;
+    onlineStatus = '';
+    const savedRoomId = onlineRoom?.id ?? localStorage.getItem(ONLINE_ROOM_KEY);
+    if (pendingInviteToken) {
+      socket.emit('invite:join-link', { token: pendingInviteToken });
+      pendingInviteToken = null;
+    } else if (savedRoomId) {
+      socket.emit('room:resume', { roomId: savedRoomId });
+    }
+    if (onlineMode === 'lobby') renderOnline();
+    if (onlineMode === 'playing') renderGame();
+  });
+  socket.on('disconnect', () => {
+    onlineConnected = false;
+    onlineStatus = 'Bağlantı kesildi. Sunucuya yeniden bağlanılıyor…';
+    if (onlineMode === 'playing') renderGame();
+    else if (onlineMode !== 'setup' && onlineMode !== 'profile') renderOnline();
+  });
+  socket.on('connect_error', () => {
+    onlineConnected = false;
+    onlineStatus = 'Çevrim içi sunucuya bağlanılamadı. Sunucu adresini veya ağ bağlantını kontrol et.';
+    if (onlineMode !== 'setup') renderOnline();
+  });
+  socket.on('presence:list', (players) => {
+    onlinePlayers = players;
+    if (onlineMode === 'lobby') renderOnline();
+  });
+  socket.on('invite:received', (invite) => {
+    if (!onlineInvites.some((item) => item.id === invite.id)) onlineInvites = [invite, ...onlineInvites];
+    if (onlineMode === 'lobby' || onlineMode === 'room') renderOnline();
+  });
+  socket.on('invite:updated', ({ inviteId, status, expiresAt, toPlayerId, toName }) => {
+    if (status !== 'pending') onlineInvites = onlineInvites.filter((invite) => invite.id !== inviteId);
+    if (status === 'pending' && expiresAt && toPlayerId && toName) {
+      outgoingInvites = [...outgoingInvites.filter((invite) => invite.id !== inviteId), { id: inviteId, toPlayerId, toName, expiresAt }];
+    } else if (status !== 'pending') outgoingInvites = outgoingInvites.filter((invite) => invite.id !== inviteId);
+    onlineStatus = status === 'accepted' ? 'Davet kabul edildi; oda açılıyor.' : '';
+    if (onlineMode === 'lobby' || onlineMode === 'room') renderOnline();
+  });
+  socket.on('invite:link-created', ({ token, expiresAt }) => {
+    const url = new URL(location.href);
+    url.hash = `invite=${encodeURIComponent(token)}`;
+    onlineInviteLink = url.toString();
+    onlineStatus = `Davet bağlantısı ${new Date(expiresAt).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })} saatine kadar geçerli.`;
+    renderOnline();
+  });
+  socket.on('matchmaking:status', ({ status }) => {
+    onlineSearching = status === 'searching';
+    onlineStatus = onlineSearching ? 'Oyuncu aranıyor… Aramayı sürdürürken AI seçeneğini kullanabilirsin.' : '';
+    if (onlineMode === 'lobby') renderOnline();
+  });
+  socket.on('matchmaking:matched', () => {
+    onlineSearching = false;
+    onlineStatus = 'Eşleşme bulundu.';
+  });
+  socket.on('room:joined', ({ roomId }) => localStorage.setItem(ONLINE_ROOM_KEY, roomId));
+  socket.on('room:left', () => {
+    onlineRoom = null;
+    onlineInviteLink = null;
+    game = null;
+    localStorage.removeItem(ONLINE_ROOM_KEY);
+    onlineMode = 'lobby';
+    onlineStatus = 'Odadan ayrıldın.';
+    renderOnline();
+  });
+  socket.on('room:state', (room) => {
+    if (onlineRoom?.id !== room.id) onlineInviteLink = null;
+    onlineRoom = room;
+    localStorage.setItem(ONLINE_ROOM_KEY, room.id);
+    onlineMovePending = false;
+    onlineStatus = '';
+    if (room.game) game = room.game;
+    if (room.status === 'playing' || room.status === 'finished') {
+      onlineMode = 'playing';
+      selectedCell = null;
+      isGameMenuOpen = false;
+      renderGame();
+    } else {
+      onlineMode = 'room';
+      renderOnline();
+    }
+  });
+  socket.on('session:restored', ({ room }) => {
+    onlineRoom = room;
+    if (room.game) game = room.game;
+  });
+  socket.on('room:closed', ({ message }) => {
+    onlineRoom = null;
+    onlineInviteLink = null;
+    game = null;
+    onlineMovePending = false;
+    localStorage.removeItem(ONLINE_ROOM_KEY);
+    onlineMode = 'lobby';
+    onlineStatus = message;
+    renderOnline();
+  });
+  socket.on('room:error', ({ message }) => {
+    onlineMovePending = false;
+    onlineStatus = message;
+    if (onlineMode === 'playing') renderGame();
+    else if (onlineMode !== 'setup' && onlineMode !== 'profile') renderOnline();
+  });
+  return onlineClient;
+}
+
+async function openOnline(): Promise<void> {
+  onlineMode = 'profile';
+  onlineStatus = '';
+  renderOnline();
+  try {
+    const client = ensureOnlineClient();
+    const session = await client.loadSession();
+    if (session) {
+      onlineProfile = session;
+      onlineMode = 'lobby';
+      client.connect();
+      renderOnline();
+    }
+  } catch (error) {
+    onlineStatus = error instanceof Error ? error.message : 'Çevrim içi sunucuya ulaşılamadı.';
+    renderOnline();
+  }
+}
+
+function settingsControls(settings: RoomSettings, disabled = false): string {
+  return `<div class="online-settings">
+    <label>Tahta<select name="online-size" ${disabled ? 'disabled' : ''}>${[
+      { rows: 6, cols: 6, label: '6 × 6' }, { rows: 10, cols: 10, label: '10 × 10' }, { rows: 20, cols: 20, label: '20 × 20' },
+    ].map((item) => `<option value="${item.rows}" ${settings.rows === item.rows && settings.cols === item.cols ? 'selected' : ''}>${item.label}</option>`).join('')}</select></label>
+    <label>Kâğıt<select name="online-paper" ${disabled ? 'disabled' : ''}>${[
+      ['classic', 'Klasik'], ['red-margin', 'Kenar çizgili'], ['soft-green', 'Mint'], ['warm-paper', 'Krem'],
+    ].map(([value, label]) => `<option value="${value}" ${settings.paperStyle === value ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+  </div>`;
+}
+
+function bindOnlineSettings(): void {
+  const apply = (): void => {
+    const room = onlineRoom;
+    const size = app.querySelector<HTMLSelectElement>('[name="online-size"]');
+    const paper = app.querySelector<HTMLSelectElement>('[name="online-paper"]');
+    if (size) onlineSettings = { ...onlineSettings, rows: Number(size.value), cols: Number(size.value) };
+    if (paper) onlineSettings = { ...onlineSettings, paperStyle: paper.value as PaperStyle };
+    if (room && room.hostId === onlineProfile?.id && room.status === 'waiting') {
+      onlineClient?.socket.emit('room:settings', { roomId: room.id, settings: onlineSettings });
+    }
+  };
+  app.querySelector<HTMLSelectElement>('[name="online-size"]')?.addEventListener('change', apply);
+  app.querySelector<HTMLSelectElement>('[name="online-paper"]')?.addEventListener('change', apply);
+}
+
+function startOnlineAiGame(): void {
+  if (onlineSearching) onlineClient?.socket.emit('matchmaking:leave');
+  onlineClient?.socket.emit('presence:set', { available: false });
+  const playerName = onlineProfile?.name ?? 'Oyuncu';
+  setup.rows = onlineSettings.rows;
+  setup.cols = onlineSettings.cols;
+  setup.aiOpponent = true;
+  setup.playerCount = 2;
+  setup.paperStyle = onlineSettings.paperStyle;
+  playerNames[0] = playerName;
+  playerNames[1] = 'Defter Ustası';
+  game = createGame(onlineSettings.rows, onlineSettings.cols, [playerName, 'Defter Ustası'], [1], 'medium', onlineSettings.paperStyle);
+  onlineMode = 'setup';
+  selectedCell = null;
+  statusMessage = '';
+  saveGame();
+  renderGame();
+  scheduleAiMove();
+}
+
+function renderOnline(): void {
+  if (onlineMode === 'profile') {
+    app.innerHTML = shell(`<section class="online-page panel">
+      <button class="text-action" type="button" data-online-action="back">← Ana menü</button>
+      <p class="eyebrow">Çevrim içi oyun</p><h1>Oyuncu adını belirle.</h1>
+      <p class="online-lead">Hesap açmadan konuk olarak katıl. Oturum çerezi tarayıcıda korunur; adın ve oyuncu kimliğin oyun odaları dışında paylaşılmaz.</p>
+      <form class="online-profile-form"><label class="field-label">Oyuncu adı<input class="text-input" name="online-name" maxlength="18" required autocomplete="nickname" value="${escapeHtml(onlineProfile?.name ?? playerNames[0] ?? '')}" /></label>
+      <button class="primary-button" type="submit">Lobiye devam et</button></form>
+      <p class="online-status" role="status">${escapeHtml(onlineStatus || 'Çevrim içi oynamak için sunucu bağlantısı gerekir.')}</p>
+    </section>`);
+    app.querySelector<HTMLButtonElement>('[data-online-action="back"]')?.addEventListener('click', () => { onlineMode = 'setup'; renderSetup(); });
+    app.querySelector<HTMLFormElement>('.online-profile-form')?.addEventListener('submit', (event) => {
+      event.preventDefault();
+      const input = app.querySelector<HTMLInputElement>('[name="online-name"]');
+      const name = input?.value.trim() ?? '';
+      if (!name || name.length > 18) { onlineStatus = 'Oyuncu adı 1–18 karakter olmalı.'; renderOnline(); return; }
+      void ensureOnlineClient().createSession(name).then((session) => {
+        onlineProfile = session;
+        playerNames[0] = session.name;
+        onlineMode = 'lobby';
+        ensureOnlineClient().connect();
+        renderOnline();
+      }).catch((error: unknown) => {
+        onlineStatus = error instanceof Error ? error.message : 'Oturum oluşturulamadı.';
+        renderOnline();
+      });
+    });
+    return;
+  }
+
+  if (onlineMode === 'room' && onlineRoom) {
+    const room = onlineRoom;
+    const isHost = room.hostId === onlineProfile?.id;
+    const everyoneReady = room.members.length >= 2 && room.members.every((member) => member.ready && member.connected);
+    const roomOutgoingCards = outgoingInvites.map((invite) => `<div class="invite-card"><div><strong>${escapeHtml(invite.toName)}</strong><small>Davet yanıtı bekleniyor</small></div><div class="invite-actions"><button class="secondary-button" type="button" data-online-action="cancel-invite" data-invite-id="${invite.id}">İptal et</button></div></div>`).join('');
+    app.innerHTML = shell(`<section class="online-page panel room-page">
+      <button class="text-action" type="button" data-online-action="lobby">← Lobi</button>
+      <p class="eyebrow">Bekleme odası</p><h1>Oyuncular masada.</h1>
+      <p class="online-lead">${isHost ? 'Davet bağlantısını paylaş; oyun tüm oyuncular hazır olduğunda başlayabilir.' : 'Oda sahibi oyunu başlatmadan önce hazır durumunu seç.'}</p>
+      <div class="room-member-list">${room.members.map((member, index) => `<div class="room-member"><span class="member-index">${index + 1}</span><div><strong>${escapeHtml(member.name)}${member.id === room.hostId ? ' · Oda sahibi' : ''}</strong><small>${member.connected ? member.ready ? 'Hazır' : 'Bekliyor' : 'Yeniden bağlanıyor…'}</small></div><span class="member-dot ${member.connected ? 'is-online' : ''}" aria-label="${member.connected ? 'Çevrim içi' : 'Bağlantı yok'}"></span></div>`).join('')}
+      ${Array.from({ length: Math.max(0, 4 - room.members.length) }, () => '<div class="room-member room-member-empty"><span class="member-index">＋</span><div><strong>Boş koltuk</strong><small>Davet bekleniyor</small></div></div>').join('')}</div>
+      ${settingsControls(room.settings, !isHost)}
+      <div class="online-actions">${isHost ? `<button class="secondary-button" type="button" data-online-action="create-link">Davet bağlantısı oluştur</button><button class="primary-button" type="button" data-online-action="start-room" ${everyoneReady ? '' : 'disabled'}>Oyunu başlat</button>` : `<button class="primary-button" type="button" data-online-action="ready" data-ready="${!room.members.find((member) => member.id === onlineProfile?.id)?.ready}">${room.members.find((member) => member.id === onlineProfile?.id)?.ready ? 'Hazır durumunu kaldır' : 'Hazırım'}</button>`}<button class="text-action" type="button" data-online-action="leave-room">Odadan ayrıl</button></div>
+      ${roomOutgoingCards ? `<section class="room-invites"><h2>Gönderilen davetler</h2>${roomOutgoingCards}</section>` : ''}
+      ${onlineInviteLink ? `<div class="invite-link-output"><input class="text-input" aria-label="Davet bağlantısı" readonly value="${escapeHtml(onlineInviteLink)}" /><button class="secondary-button" type="button" data-online-action="copy-link">Kopyala</button></div>` : ''}
+      <p class="online-status" role="status">${escapeHtml(onlineStatus || (everyoneReady ? 'Herkes hazır.' : `${room.members.length}/4 oyuncu · ${room.members.length < 2 ? 'Bir oyuncu daha davet et.' : 'Oyuncuların hazır olmasını bekliyor.'}`))}</p>
+    </section>`);
+    bindOnlineSettings();
+    bindOnlineActions();
+    return;
+  }
+
+  const players = onlinePlayers.filter((player) => player.id !== onlineProfile?.id);
+  const inviteCards = onlineInvites.map((invite) => `<div class="invite-card"><div><strong>${escapeHtml(invite.fromName)}</strong><small>Seni bir SOS odasına çağırıyor</small></div><div class="invite-actions"><button class="secondary-button" type="button" data-online-action="decline" data-invite-id="${invite.id}">Reddet</button><button class="primary-button" type="button" data-online-action="accept" data-invite-id="${invite.id}">Kabul et</button></div></div>`).join('');
+  const outgoingCards = outgoingInvites.map((invite) => `<div class="invite-card"><div><strong>${escapeHtml(invite.toName)}</strong><small>Davet yanıtı bekleniyor</small></div><div class="invite-actions"><button class="secondary-button" type="button" data-online-action="cancel-invite" data-invite-id="${invite.id}">İptal et</button></div></div>`).join('');
+  app.innerHTML = shell(`<section class="online-page panel lobby-page">
+    <button class="text-action" type="button" data-online-action="back">← Ana menü</button>
+    <div class="lobby-heading"><div><p class="eyebrow">Çevrim içi lobi</p><h1>Selam, ${escapeHtml(onlineProfile?.name ?? 'oyuncu')}.</h1><p class="online-lead">${onlineConnected ? 'Bir oyun yolu seç veya bekleyen oyunculara göz at.' : 'Sunucu bağlantısı bekleniyor…'}</p></div><span class="connection-pill ${onlineConnected ? 'is-online' : ''}">${onlineConnected ? 'Bağlı' : 'Bağlanıyor'}</span></div>
+    <div class="lobby-grid">
+      <section class="lobby-card"><div class="lobby-card-heading"><div><h2>Hızlı eşleşme</h2><p>Benzer ayarlarla bekleyen oyuncuyu bul.</p></div></div>
+        ${settingsControls(onlineSettings)}
+        <div class="online-actions"><button class="primary-button" type="button" data-online-action="match" ${!onlineConnected || onlineSearching ? 'disabled' : ''}>${onlineSearching ? 'Oyuncu aranıyor…' : 'Eşleşme ara'}</button><button class="secondary-button" type="button" data-online-action="ai">AI ile oyna</button>${onlineSearching ? '<button class="text-action" type="button" data-online-action="cancel-match">Aramayı durdur</button>' : ''}</div>
+      </section>
+      <section class="lobby-card"><div class="lobby-card-heading"><div><h2>Bekleyen oyuncular</h2><p>Yalnızca oynamaya açık kişiler görünür.</p></div><label class="visibility-toggle"><input type="checkbox" name="online-visible" ${onlineVisible ? 'checked' : ''} ${!onlineConnected ? 'disabled' : ''} /><span>Listede görün</span></label></div>
+        <div class="waiting-player-list">${players.length ? players.map((player) => `<div class="waiting-player"><span class="member-dot is-online"></span><div><strong>${escapeHtml(player.name)}</strong><small>Oynamaya açık</small></div><button class="secondary-button" type="button" data-online-action="invite" data-player-id="${player.id}" ${!onlineConnected ? 'disabled' : ''}>Davet et</button></div>`).join('') : '<p class="empty-state">Şu anda bekleyen oyuncu yok. Hızlı eşleşmeyi dene veya davet bağlantısı oluştur.</p>'}</div>
+        <button class="text-action" type="button" data-online-action="create-link" ${!onlineConnected ? 'disabled' : ''}>Özel davet bağlantısı oluştur</button>${onlineInviteLink ? `<div class="invite-link-output"><input class="text-input" aria-label="Davet bağlantısı" readonly value="${escapeHtml(onlineInviteLink)}" /><button class="secondary-button" type="button" data-online-action="copy-link">Kopyala</button></div>` : ''}
+      </section>
+    </div>
+    ${inviteCards ? `<section class="lobby-card invite-inbox"><div class="lobby-card-heading"><div><h2>Gelen davetler</h2><p>Bir davet kabul edildiğinde bekleme odasına geçersin.</p></div></div>${inviteCards}</section>` : ''}
+    ${outgoingCards ? `<section class="lobby-card invite-inbox"><div class="lobby-card-heading"><div><h2>Gönderilen davetler</h2><p>Yanıt gelmeden önce isteği iptal edebilirsin.</p></div></div>${outgoingCards}</section>` : ''}
+    <p class="online-status" role="status">${escapeHtml(onlineStatus || (onlineSearching ? 'Oyuncu aranıyor…' : ''))}</p>
+  </section>`);
+  bindOnlineSettings();
+  app.querySelector<HTMLInputElement>('[name="online-visible"]')?.addEventListener('change', (event) => {
+    onlineVisible = (event.currentTarget as HTMLInputElement).checked;
+    onlineClient?.socket.emit('presence:set', { available: onlineVisible });
+  });
+  bindOnlineActions();
+}
+
+function bindOnlineActions(): void {
+  app.querySelectorAll<HTMLButtonElement>('[data-online-action]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const action = button.dataset.onlineAction;
+      const socket = onlineClient?.socket;
+      if (action === 'back') { onlineMode = 'setup'; renderSetup(); }
+      else if (action === 'lobby' && onlineRoom) socket?.emit('room:leave', { roomId: onlineRoom.id });
+      else if (action === 'lobby') { onlineMode = 'lobby'; renderOnline(); }
+      else if (action === 'match') {
+        onlineVisible = false;
+        socket?.emit('presence:set', { available: false });
+        socket?.emit('matchmaking:join', { settings: onlineSettings });
+      }
+      else if (action === 'cancel-match') socket?.emit('matchmaking:leave');
+      else if (action === 'ai') startOnlineAiGame();
+      else if (action === 'invite') {
+        const toPlayerId = button.dataset.playerId;
+        onlineVisible = false;
+        if (toPlayerId) socket?.emit('invite:send', { toPlayerId, settings: onlineSettings });
+        onlineStatus = 'Davet gönderildi.';
+        renderOnline();
+      } else if (action === 'accept' && button.dataset.inviteId) socket?.emit('invite:accept', { inviteId: button.dataset.inviteId });
+      else if (action === 'decline' && button.dataset.inviteId) socket?.emit('invite:decline', { inviteId: button.dataset.inviteId });
+      else if (action === 'cancel-invite' && button.dataset.inviteId) socket?.emit('invite:cancel', { inviteId: button.dataset.inviteId });
+      else if (action === 'create-link') {
+        onlineVisible = false;
+        socket?.emit('presence:set', { available: false });
+        socket?.emit('invite:create-link', { settings: onlineRoom?.settings ?? onlineSettings });
+      } else if (action === 'copy-link' && onlineInviteLink) {
+        if (navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(onlineInviteLink).then(() => {
+            onlineStatus = 'Davet bağlantısı panoya kopyalandı.';
+            renderOnline();
+          }).catch(() => { onlineStatus = 'Bağlantı alanından metni seçip kopyala.'; renderOnline(); });
+        } else {
+          onlineStatus = 'Bağlantı alanından metni seçip kopyala.';
+          renderOnline();
+        }
+      }
+      else if (action === 'ready' && onlineRoom) {
+        socket?.emit('room:ready', { roomId: onlineRoom.id, ready: button.dataset.ready === 'true' });
+      } else if (action === 'start-room' && onlineRoom) socket?.emit('room:start', { roomId: onlineRoom.id });
+      else if (action === 'leave-room' && onlineRoom) socket?.emit('room:leave', { roomId: onlineRoom.id });
+    });
+  });
+}
+
 function fitBoard(): void {
   if (!game) return;
   const board = app.querySelector<HTMLElement>('.board');
@@ -241,7 +572,7 @@ function fitBoard(): void {
   if (!board || !frame || !paper) return;
 
   const availableWidth = Math.max(0, frame.clientWidth - 4);
-  const maxBoardHeight = Math.min(window.innerHeight * (window.innerWidth <= 560 ? 0.52 : 0.66), 720);
+  const maxBoardHeight = Math.min(window.innerHeight * (onlineMode === 'playing' ? 0.58 : window.innerWidth <= 560 ? 0.52 : 0.66), 720);
   const cellSize = Math.max(1, Math.floor(Math.min(availableWidth / game.cols, maxBoardHeight / game.rows, 46)));
   board.style.setProperty('--cell-size', `${cellSize}px`);
   paper.style.setProperty('--notebook-grid-size', `${cellSize}px`);
@@ -251,11 +582,17 @@ function fitBoard(): void {
   const boardBorder = Number.parseFloat(window.getComputedStyle(board).borderLeftWidth) || 0;
   paper.style.setProperty('--grid-origin-x', `${boardRect.left - paperRect.left - paper.clientLeft + boardBorder}px`);
   paper.style.setProperty('--grid-origin-y', `${boardRect.top - paperRect.top - paper.clientTop + boardBorder}px`);
+  const shellElement = app.querySelector<HTMLElement>('.app-shell-game');
+  shellElement?.style.setProperty('--notebook-grid-size', `${cellSize}px`);
+  shellElement?.style.setProperty('--notebook-grid-origin-x', `${boardRect.left + boardBorder}px`);
+  shellElement?.style.setProperty('--notebook-grid-origin-y', `${boardRect.top + boardBorder}px`);
 }
 
 function renderGame(): void {
   if (!game) return renderSetup();
+  const isOnlineGame = onlineMode === 'playing' && Boolean(onlineRoom);
   const activePlayer = game.players[game.currentPlayerIndex];
+  const isOnlineTurn = !isOnlineGame || activePlayer.id === onlineProfile?.id;
   const lastMove = game.moves.at(-1);
   const firstEmptyIndex = game.cells.findIndex((cell) => cell === null);
   const recentlyScored = new Set((lastMove?.scoredLines ?? []).flat().map(({ row, col }) => `${row}:${col}`));
@@ -290,7 +627,7 @@ function renderGame(): void {
     const letterMarkup = stroke
       ? `<svg class="cell-handwriting ink-${cell?.letter.toLowerCase()}" viewBox="0 0 1 1" aria-hidden="true"><path d="${stroke.map((point, pointIndex) => `${pointIndex === 0 ? 'M' : 'L'} ${point.x.toFixed(3)} ${point.y.toFixed(3)}`).join(' ')}" /></svg>`
       : cell ? `<span class="cell-letter ink-${cell.letter.toLowerCase()}" aria-hidden="true">${cell.letter}</span>` : '';
-    return `<button class="${classes}" type="button" role="gridcell" tabindex="${isSelected || (!selectedCell && index === firstEmptyIndex) ? 0 : -1}" data-row="${row}" data-col="${col}" aria-label="${escapeHtml(label)}" aria-selected="${isSelected}" ${cell || game!.phase === 'finished' || game!.players[game!.currentPlayerIndex].isAI ? 'disabled' : ''}>
+    return `<button class="${classes}" type="button" role="gridcell" tabindex="${isSelected || (!selectedCell && index === firstEmptyIndex) ? 0 : -1}" data-row="${row}" data-col="${col}" aria-label="${escapeHtml(label)}" aria-selected="${isSelected}" ${cell || game!.phase === 'finished' || game!.players[game!.currentPlayerIndex].isAI || (isOnlineGame && (!isOnlineTurn || !onlineConnected || onlineMovePending)) ? 'disabled' : ''}>
       ${cell ? `${letterMarkup}<span class="cell-owner owner-${ownerIndexes.get(cell.playerId)}" aria-hidden="true"></span>` : ''}
     </button>`;
   }).join('');
@@ -306,20 +643,21 @@ function renderGame(): void {
       ? `Satır ${selectedCell.row + 1}, sütun ${selectedCell.col + 1} seçildi. Harfini belirle.`
       : `${activeLetter} aktif · Dokunarak yerleştir veya karede S/O çiz.`;
   const moveCount = game.moves.length;
-  const canChooseLetter = game.phase === 'playing' && !activePlayer.isAI;
+  const canChooseLetter = game.phase === 'playing' && !activePlayer.isAI && isOnlineTurn && (!isOnlineGame || (onlineConnected && !onlineMovePending));
   const letterPrompt = selectedCell
     ? `Satır ${selectedCell.row + 1}, sütun ${selectedCell.col + 1} seçili`
     : game.phase === 'finished'
       ? 'Yeni oyun başlatarak devam edebilirsin'
       : activePlayer.isAI
         ? 'Rakip hamle yapıyor'
-          : `Dokun: ${activeLetter} · S/O çizmek için karede basılı tutup sürükle`;
+          : isOnlineGame ? `Dokun: ${activeLetter} · Sıra: ${activePlayer.name}`
+            : `Dokun: ${activeLetter} · S/O çizmek için karede basılı tutup sürükle`;
 
   app.innerHTML = shell(`
-    <section aria-labelledby="game-title">
+    <section class="${isOnlineGame ? 'online-game-view' : ''}" aria-labelledby="game-title">
       <div class="game-header">
-        <div><p class="eyebrow">${game.rows} × ${game.cols} kare · ${moveCount} hamle</p><h1 id="game-title">Oyun tahtası</h1></div>
-        <div class="game-actions"><button class="game-menu-button" type="button" data-action="open-menu" aria-label="Oyun menüsünü aç" aria-expanded="${isGameMenuOpen}"><span aria-hidden="true">☰</span></button></div>
+        <div><p class="eyebrow">${isOnlineGame ? `${onlineConnected ? 'Çevrim içi' : 'Yeniden bağlanıyor'} · ` : ''}${game.rows} × ${game.cols} kare · ${moveCount} hamle</p><h1 id="game-title">${isOnlineGame ? 'SOS masası' : 'Oyun tahtası'}</h1></div>
+        <div class="game-actions"><button class="fullscreen-button" type="button" data-action="fullscreen" aria-pressed="${isFullscreen}" aria-label="${isFullscreen ? 'Tam ekrandan çık' : 'Tam ekrana geç'}">${isFullscreen ? 'Tam ekrandan çık' : 'Tam ekran'}</button><button class="game-menu-button" type="button" data-action="open-menu" aria-label="Oyun menüsünü aç" aria-expanded="${isGameMenuOpen}"><span aria-hidden="true">☰</span></button></div>
       </div>
       <div class="game-layout">
         <aside class="sidebar panel" aria-label="Oyuncu skorları">
@@ -327,7 +665,7 @@ function renderGame(): void {
           <div class="player-list">${game.players.map((player, index) => `<div class="player-card ${index === game!.currentPlayerIndex && game!.phase === 'playing' ? 'active' : ''}" aria-current="${index === game!.currentPlayerIndex && game!.phase === 'playing' ? 'step' : 'false'}">
             <div class="player-name-wrap"><div class="player-name">${escapeHtml(player.name)}</div><div class="player-turn">${player.isAI ? `AI · ${aiDifficultyLabels[player.aiDifficulty ?? 'medium']}` : index === game!.currentPlayerIndex && game!.phase === 'playing' ? 'Sıra sende' : `${index + 1}. oyuncu`}</div></div><div class="player-score" aria-label="${player.score} puan">${player.score}</div>
           </div>`).join('')}</div>
-          <div class="turn-callout" aria-live="polite" ${game.phase === 'finished' ? 'hidden' : ''}><strong>${selectedCell ? 'Harfini seç' : activePlayer.isAI ? 'AI hamlesi' : 'Nasıl oynanır'}</strong>${escapeHtml(turnText)}</div>
+          <div class="turn-callout" aria-live="polite" ${game.phase === 'finished' ? 'hidden' : ''}><strong>${selectedCell ? 'Harfini seç' : activePlayer.isAI ? 'AI hamlesi' : isOnlineGame && !onlineConnected ? 'Bağlantı kesildi' : 'Nasıl oynanır'}</strong>${escapeHtml(onlineMovePending ? 'Hamle sunucuya gönderiliyor…' : onlineStatus || turnText)}</div>
         </aside>
         <section class="board-panel panel paper-${game.paperStyle ?? 'classic'}" aria-label="Oyun tahtası" tabindex="-1">
           <div class="paper-margin-line" aria-hidden="true"></div>
@@ -339,12 +677,12 @@ function renderGame(): void {
       <div class="game-dock" role="group" aria-label="Oyun kontrolleri">
         <div class="dock-turn"><strong>${escapeHtml(leadText)}</strong><small>${escapeHtml(letterPrompt)}</small></div>
         <div class="letter-options" role="group" aria-label="Aktif harf seçimi"><button class="letter-button" type="button" data-letter="S" aria-label="S harfini seç" aria-pressed="${activeLetter === 'S'}" ${canChooseLetter ? '' : 'disabled'}>S</button><button class="letter-button" type="button" data-letter="O" aria-label="O harfini seç" aria-pressed="${activeLetter === 'O'}" ${canChooseLetter ? '' : 'disabled'}>O</button></div>
-        <button class="dock-undo" type="button" data-action="undo" aria-label="Son hamleyi geri al" ${moveCount === 0 ? 'disabled' : ''}><span aria-hidden="true">↶</span><small>Geri al</small></button>
+        ${isOnlineGame ? `<button class="dock-undo" type="button" data-action="leave-online" aria-label="Çevrim içi odadan ayrıl"><span aria-hidden="true">↗</span><small>Ayrıl</small></button>` : `<button class="dock-undo" type="button" data-action="undo" aria-label="Son hamleyi geri al" ${moveCount === 0 ? 'disabled' : ''}><span aria-hidden="true">↶</span><small>Geri al</small></button>`}
       </div>
-      ${isGameMenuOpen ? `<div class="game-overlay" data-overlay="menu"><section class="game-dialog game-menu-sheet" role="dialog" aria-modal="true" aria-labelledby="game-menu-title" tabindex="-1"><div class="sheet-handle" aria-hidden="true"></div><header class="dialog-header"><div><p class="eyebrow">Oyun duraklatıldı</p><h2 id="game-menu-title">Oyun menüsü</h2></div><button class="dialog-close" type="button" data-action="close-menu" aria-label="Menüyü kapat">×</button></header><button class="menu-action menu-action-primary" type="button" data-action="close-menu"><span>Oyuna dön</span><span aria-hidden="true">▶</span></button><button class="menu-action" type="button" data-action="undo" ${moveCount === 0 ? 'disabled' : ''}><span>Son hamleyi geri al</span><span aria-hidden="true">↶</span></button><button class="menu-action menu-action-danger" type="button" data-action="request-new"><span>Yeni oyun kur</span><span aria-hidden="true">＋</span></button></section></div>` : ''}
+      ${isGameMenuOpen ? `<div class="game-overlay" data-overlay="menu"><section class="game-dialog game-menu-sheet" role="dialog" aria-modal="true" aria-labelledby="game-menu-title" tabindex="-1"><div class="sheet-handle" aria-hidden="true"></div><header class="dialog-header"><div><p class="eyebrow">Oyun duraklatıldı</p><h2 id="game-menu-title">Oyun menüsü</h2></div><button class="dialog-close" type="button" data-action="close-menu" aria-label="Menüyü kapat">×</button></header><button class="menu-action menu-action-primary" type="button" data-action="close-menu"><span>Oyuna dön</span><span aria-hidden="true">▶</span></button>${isOnlineGame ? `<button class="menu-action menu-action-danger" type="button" data-action="leave-online"><span>Odadan ayrıl</span><span aria-hidden="true">↗</span></button>` : `<button class="menu-action" type="button" data-action="undo" ${moveCount === 0 ? 'disabled' : ''}><span>Son hamleyi geri al</span><span aria-hidden="true">↶</span></button><button class="menu-action menu-action-danger" type="button" data-action="request-new"><span>Yeni oyun kur</span><span aria-hidden="true">＋</span></button>`}</section></div>` : ''}
       ${isNewGameConfirmOpen ? `<div class="game-overlay" data-overlay="confirm"><section class="game-dialog confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="new-game-title" tabindex="-1"><p class="eyebrow">Yeni oyun</p><h2 id="new-game-title">Bu oyundan çıkılsın mı?</h2><p>Mevcut tahta kapatılacak. Bu işlem geri alınamaz.</p><div class="dialog-actions"><button class="secondary-button" type="button" data-action="cancel-new">Oyuna dön</button><button class="primary-button" type="button" data-action="confirm-new">Yeni oyun kur</button></div></section></div>` : ''}
-      ${game.phase === 'finished' && !isNewGameConfirmOpen ? `<div class="game-overlay result-overlay"><section class="game-dialog result-dialog" role="dialog" aria-modal="true" aria-labelledby="result-title" tabindex="-1"><div class="result-medal" aria-hidden="true">${winner ? '★' : '='}</div><p class="eyebrow">Oyun tamamlandı</p><h2 id="result-title">${escapeHtml(leadText)}</h2><div class="result-scores">${game.players.map((player) => `<div><span>${escapeHtml(player.name)}</span><strong>${player.score}</strong></div>`).join('')}</div><button class="primary-button" type="button" data-action="rematch">Aynı ayarlarla tekrar oyna</button><button class="text-action" type="button" data-action="request-new">Yeni oyun kur</button></section></div>` : ''}
-    </section>`);
+      ${game.phase === 'finished' && !isNewGameConfirmOpen ? `<div class="game-overlay result-overlay"><section class="game-dialog result-dialog" role="dialog" aria-modal="true" aria-labelledby="result-title" tabindex="-1"><div class="result-medal" aria-hidden="true">${winner ? '★' : '='}</div><p class="eyebrow">Oyun tamamlandı</p><h2 id="result-title">${escapeHtml(leadText)}</h2><div class="result-scores">${game.players.map((player) => `<div><span>${escapeHtml(player.name)}</span><strong>${player.score}</strong></div>`).join('')}</div>${isOnlineGame ? '<button class="primary-button" type="button" data-action="leave-online">Lobiye dön</button>' : '<button class="primary-button" type="button" data-action="rematch">Aynı ayarlarla tekrar oyna</button><button class="text-action" type="button" data-action="request-new">Yeni oyun kur</button>'}</section></div>` : ''}
+    </section>`, isOnlineGame, true);
   fitBoard();
   if (moveToAnimate === game.moves.length) moveToAnimate = null;
   const dialogs = app.querySelectorAll<HTMLElement>('.game-overlay .game-dialog');
@@ -448,6 +786,10 @@ function renderGame(): void {
     isGameMenuOpen = true;
     renderGame();
   }));
+  app.querySelectorAll<HTMLButtonElement>('[data-action="fullscreen"]').forEach((button) => button.addEventListener('click', () => { void toggleFullscreen(); }));
+  app.querySelectorAll<HTMLButtonElement>('[data-action="leave-online"]').forEach((button) => button.addEventListener('click', () => {
+    if (onlineRoom) onlineClient?.socket.emit('room:leave', { roomId: onlineRoom.id });
+  }));
   app.querySelectorAll<HTMLButtonElement>('[data-action="close-menu"]').forEach((button) => button.addEventListener('click', () => {
     isGameMenuOpen = false;
     renderGame();
@@ -492,7 +834,7 @@ function renderGame(): void {
     scheduleAiMove();
   }));
   app.querySelectorAll<HTMLButtonElement>('[data-action="undo"]').forEach((button) => button.addEventListener('click', () => {
-    if (!game) return;
+    if (!game || isOnlineGame) return;
     if (aiTimer !== null) window.clearTimeout(aiTimer);
     aiTimer = null;
     const undoneMove = game.moves.at(-1);
@@ -582,7 +924,7 @@ function normalizeStroke(points: StrokePoint[]): StrokePoint[] {
 }
 
 function scheduleAiMove(): void {
-  if (aiTimer !== null || isGameMenuOpen || isNewGameConfirmOpen || !game || game.phase !== 'playing' || !game.players[game.currentPlayerIndex].isAI) return;
+  if (onlineMode === 'playing' || aiTimer !== null || isGameMenuOpen || isNewGameConfirmOpen || !game || game.phase !== 'playing' || !game.players[game.currentPlayerIndex].isAI) return;
   const aiPlayer = game.players[game.currentPlayerIndex];
   const difficulty = aiPlayer.aiDifficulty ?? 'medium';
   const stages = aiThinkingStages[difficulty];
@@ -612,6 +954,21 @@ function scheduleAiMove(): void {
 
 function makeMove(letter: Letter, stroke?: StrokePoint[]): void {
   if (!game || !selectedCell) return;
+  if (onlineMode === 'playing') {
+    if (!onlineRoom || !onlineClient?.socket.connected || onlineMovePending || game.players[game.currentPlayerIndex]?.id !== onlineProfile?.id) return;
+    onlineMovePending = true;
+    statusMessage = 'Hamle sunucuya gönderiliyor…';
+    onlineClient.socket.emit('game:move', {
+      roomId: onlineRoom.id,
+      moveId: crypto.randomUUID(),
+      row: selectedCell.row,
+      col: selectedCell.col,
+      letter,
+      ...(stroke ? { stroke } : {}),
+    });
+    renderGame();
+    return;
+  }
   try {
     const movingPlayer = game.players[game.currentPlayerIndex];
     game = playMove(game, selectedCell.row, selectedCell.col, letter, stroke);
@@ -633,8 +990,58 @@ function makeMove(letter: Letter, stroke?: StrokePoint[]): void {
   }
 }
 
+async function toggleFullscreen(): Promise<void> {
+  const shellElement = app.querySelector<HTMLElement>('.app-shell-game');
+  if (!shellElement) return;
+  if (onlineViewportFallback && !document.fullscreenElement) {
+    onlineViewportFallback = false;
+    shellElement.classList.remove('app-shell-online-game', 'online-viewport-fallback');
+    shellElement.querySelector<HTMLElement>('header.topbar')?.removeAttribute('hidden');
+    renderGame();
+    return;
+  }
+  if (document.fullscreenElement) {
+    await document.exitFullscreen().catch(() => undefined);
+    onlineViewportFallback = false;
+  } else if (app.requestFullscreen) {
+    try {
+      await app.requestFullscreen();
+      onlineViewportFallback = false;
+    } catch {
+      onlineViewportFallback = true;
+      onlineStatus = 'Tarayıcı tam ekrana izin vermedi; sade oyun görünümü açık.';
+    }
+  } else {
+    onlineViewportFallback = true;
+    onlineStatus = 'Bu tarayıcı gerçek tam ekranı desteklemiyor; sade oyun görünümü açık.';
+  }
+  if (onlineViewportFallback) {
+    shellElement.classList.add('app-shell-online-game', 'online-viewport-fallback');
+    shellElement.querySelector<HTMLElement>('header.topbar')?.setAttribute('hidden', '');
+  }
+  syncFullscreenControls();
+  const status = app.querySelector<HTMLElement>('.status-line');
+  if (status && onlineStatus) status.textContent = onlineStatus;
+}
+
+function syncFullscreenControls(): void {
+  isFullscreen = Boolean(document.fullscreenElement);
+  const shellElement = app.querySelector<HTMLElement>('.app-shell-game');
+  if (shellElement && onlineMode !== 'playing' && !onlineViewportFallback) {
+    const header = shellElement.querySelector<HTMLElement>('header.topbar');
+    shellElement.classList.toggle('app-shell-online-game', isFullscreen);
+    if (header) header.hidden = isFullscreen;
+  }
+  const button = app.querySelector<HTMLButtonElement>('[data-action="fullscreen"]');
+  if (!button) return;
+  button.textContent = isFullscreen ? 'Tam ekrandan çık' : 'Tam ekran';
+  button.setAttribute('aria-label', isFullscreen ? 'Tam ekrandan çık' : 'Tam ekrana geç');
+  button.setAttribute('aria-pressed', String(isFullscreen));
+}
+
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape' || !game) return;
+  if (Date.now() - lastFullscreenChangeAt < 400) return;
   if (isNewGameConfirmOpen) {
     isNewGameConfirmOpen = false;
     renderGame();
@@ -653,7 +1060,18 @@ window.addEventListener('keydown', (event) => {
 });
 
 window.addEventListener('resize', fitBoard);
-if (game) {
+document.addEventListener('fullscreenchange', () => {
+  lastFullscreenChangeAt = Date.now();
+  syncFullscreenControls();
+  window.requestAnimationFrame(fitBoard);
+});
+
+const inviteTokenFromHash = new URLSearchParams(location.hash.slice(1)).get('invite');
+if (inviteTokenFromHash) {
+  pendingInviteToken = inviteTokenFromHash;
+  history.replaceState(null, '', `${location.pathname}${location.search}`);
+  void openOnline();
+} else if (game) {
   renderGame();
   scheduleAiMove();
 } else renderSetup();
