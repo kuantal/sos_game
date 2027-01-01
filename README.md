@@ -16,7 +16,7 @@ Canlı oyun: [kuantal.github.io/sos_game](https://kuantal.github.io/sos_game/)
 - Üretim API’si için PostgreSQL `DATABASE_URL`, `NODE_ENV=production` ve istemci kökenlerini içeren `ALLOWED_ORIGINS` ayarlanmalıdır. API ilk açılışta `server/migrations/001_initial.sql` migration’ını uygular.
 - `SESSION_COOKIE_SAMESITE=none` yalnızca istemci ve API farklı site kökenlerinde barındırılıyorsa kullanılmalıdır; bu durumda HTTPS ve güvenli çerez zorunludur. Tarayıcıların üçüncü taraf çerez engelleri nedeniyle üretimde aynı site alt alanı veya aynı kökene reverse proxy tercih edilir. Ters proxy arkasında `TRUST_PROXY=1` yalnızca proxy güvenilir olduğunda ayarlanır.
 - Üretim istemcisini derlemeden önce `VITE_ONLINE_SERVER_URL` değerini HTTPS API adresine ayarla. `npm run build` statik istemciyi `dist/`, Node API’sini `dist-server/` altına hazırlar; `npm run start:api` API’yi başlatır.
-- GitHub Pages yalnızca statik istemciyi barındırır; tek başına WebSocket API’si veya PostgreSQL sağlamaz. Canlı GitHub Pages adresinde çevrim içi oyun için API’yi ayrıca barındırıp istemciyi API adresiyle yeniden derlemek gerekir. API yapılandırılmasa da yerel oyun ve yerel AI çalışmaya devam eder.
+- GitHub Pages yalnızca statik istemciyi barındırır; tek başına WebSocket API’si veya PostgreSQL sağlamaz. Canlı Pages dağıtımında çevrim içi oyun için API’yi ayrıca barındırın ve depo ayarlarında Actions değişkeni olarak `VITE_ONLINE_SERVER_URL` tanımlayın; Pages workflow’u adresi istemci derlemesine aktarır. API yapılandırılmamışsa çevrim içi mod açıklayıcı bir mesaj gösterir; yerel oyun ve yerel AI çalışmaya devam eder.
 
 ## Kontroller
 

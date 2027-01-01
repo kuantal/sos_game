@@ -54,22 +54,33 @@ export class OnlineClient {
     });
   }
 
+  private ensureServerConfigured(): void {
+    const isLocalDevelopment = ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname);
+    if (!this.baseUrl && !isLocalDevelopment) {
+      throw new Error('Çevrim içi sunucu yapılandırılmamış. GitHub Pages yalnızca oyun arayüzünü barındırır; çevrim içi oyun için API sunucusu kurulup VITE_ONLINE_SERVER_URL ayarlanmalıdır.');
+    }
+  }
+
   async loadSession(): Promise<Pick<SessionProfile, 'id' | 'name'> | null> {
+    this.ensureServerConfigured();
     const response = await fetch(`${this.baseUrl}/api/session`, { credentials: 'include' });
     if (response.status === 401) return null;
     if (!response.ok) throw new Error('Çevrim içi oturum bilgisi alınamadı.');
-    return await response.json() as Pick<SessionProfile, 'id' | 'name'>;
+    const session = await response.json().catch(() => null) as Pick<SessionProfile, 'id' | 'name'> | null;
+    if (!session?.id || !session.name) throw new Error('Sunucudan geçerli bir oturum yanıtı alınamadı. API adresini kontrol edin.');
+    return session;
   }
 
   async createSession(name: string): Promise<Pick<SessionProfile, 'id' | 'name'>> {
+    this.ensureServerConfigured();
     const response = await fetch(`${this.baseUrl}/api/session`, {
       method: 'POST',
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ name }),
     });
-    const result = await response.json() as { id?: string; name?: string; error?: string };
-    if (!response.ok || !result.id || !result.name) throw new Error(result.error ?? 'Çevrim içi oturum oluşturulamadı.');
+    const result = await response.json().catch(() => null) as { id?: string; name?: string; error?: string } | null;
+    if (!response.ok || !result?.id || !result.name) throw new Error(result?.error ?? 'Çevrim içi oturum oluşturulamadı.');
     return { id: result.id, name: result.name };
   }
 

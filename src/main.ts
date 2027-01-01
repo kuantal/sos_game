@@ -1,4 +1,5 @@
 import './styles.css';
+import QRCode from 'qrcode';
 import { chooseAIMove } from './ai.js';
 import { createGame, getWinner, isValidGameState, playMove, undoMove, type AIDifficulty, type GameState, type Letter, type PaperStyle } from './game.js';
 import { recognizeLetter, type StrokePoint } from './handwriting.js';
@@ -41,16 +42,17 @@ let isFullscreen = false;
 let pendingInviteToken: string | null = null;
 let onlineInviteLink: string | null = null;
 let lastFullscreenChangeAt = 0;
+let isQrDialogOpening = false;
 
-function shell(content: string, cleanGame = false, gameSurface = false): string {
+function shell(content: string, cleanGame = false, gameSurface = false, showQr = false): string {
   const immersiveClass = cleanGame || (gameSurface && (isFullscreen || onlineViewportFallback));
   return `<div class="app-shell${gameSurface ? ' app-shell-game' : ''}${immersiveClass ? ' app-shell-online-game' : ''}${onlineViewportFallback && gameSurface ? ' online-viewport-fallback' : ''}">
-    ${cleanGame ? '' : `<header class="topbar">
+    ${cleanGame || gameSurface ? '' : `<header class="topbar">
       <a class="brand" href="#" aria-label="SOS oyunu ana sayfa">
         <span class="brand-mark" aria-hidden="true">S.O.S</span>
         <span class="brand-copy"><strong>Kareli Defter</strong><span>Arkadaşlarla SOS</span></span>
       </a>
-      <span class="top-note">Bir kalem, bir kareli sayfa, bolca dikkat.</span>
+      <div class="topbar-actions"><span class="top-note">Bir kalem, bir kareli sayfa, bolca dikkat.</span>${showQr ? `<button class="qr-trigger" type="button" data-action="show-current-qr" aria-label="Bu sayfayı telefonda açmak için QR kodunu göster"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h3v3h-3zM19 14h2v2h-2zM19 19h2v2h-2zM14 19h2v2h-2zM7 7H6v1h1zM18 7h-1v1h1zM7 18H6v1h1z" /></svg><span>Mobilde aç</span></button>` : ''}</div>
     </header>`}
     <main>${content}</main>
   </div>`;
@@ -92,6 +94,44 @@ function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (char) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   })[char] ?? char);
+}
+
+async function showCurrentPageQr(): Promise<void> {
+  if (isQrDialogOpening || app.querySelector('.qr-dialog')) return;
+  isQrDialogOpening = true;
+  try {
+    const url = window.location.href;
+    const image = await QRCode.toDataURL(url, {
+      width: 240,
+      margin: 2,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#252833', light: '#fffefa' },
+    });
+    const dialog = document.createElement('dialog');
+    dialog.className = 'qr-dialog';
+    dialog.setAttribute('aria-labelledby', 'qr-dialog-title');
+    dialog.innerHTML = `<div class="qr-dialog-content">
+      <button class="qr-dialog-close" type="button" aria-label="QR penceresini kapat">×</button>
+      <p class="eyebrow">Mobilde aç</p>
+      <h2 id="qr-dialog-title">Bu sayfayı telefonunda aç</h2>
+      <p class="qr-dialog-help">Telefonunun kamerasıyla kodu tara.</p>
+      <img class="qr-image" src="${image}" alt="${escapeHtml(url)} adresini açan QR kod" />
+      <p class="qr-dialog-url">${escapeHtml(url)}</p>
+    </div>`;
+    app.append(dialog);
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    dialog.addEventListener('click', (event) => {
+      if (event.target === dialog) dialog.close();
+    });
+    dialog.querySelector<HTMLButtonElement>('.qr-dialog-close')?.addEventListener('click', () => dialog.close());
+    dialog.showModal();
+    dialog.querySelector<HTMLButtonElement>('.qr-dialog-close')?.focus();
+  } catch {
+    const error = app.querySelector<HTMLElement>('#setup-error');
+    if (error) error.textContent = 'QR kodu oluşturulamadı. Sayfa adresini kontrol edip yeniden dene.';
+  } finally {
+    isQrDialogOpening = false;
+  }
 }
 
 function renderSetup(): void {
@@ -195,9 +235,10 @@ function renderSetup(): void {
           </svg>
         </div>
       </aside>
-    </section>`);
+    </section>`, false, false, true);
 
   app.querySelector<HTMLButtonElement>('[data-action="open-online"]')?.addEventListener('click', () => { void openOnline(); });
+  app.querySelector<HTMLButtonElement>('[data-action="show-current-qr"]')?.addEventListener('click', () => { void showCurrentPageQr(); });
 
   app.querySelectorAll<HTMLButtonElement>('[data-players]').forEach((button) => {
     button.addEventListener('click', () => {
